@@ -31,9 +31,9 @@ DEFAULT_SETTINGS = {"adb_dir": "C:\\adb\\platform-tools" if os.name == "nt" else
                     "ram_warn_gb": 2.0, "stagger": 5, "hang_timeout": 45}
 DEFAULT_ACCOUNTS = [
     {"name": "acc1", "serial": "127.0.0.1:16384", "style": "balanced", "loot_priority": "balanced", "booster": "health",
-     "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1},
+     "skill_enabled": True, "skill_min_wave": 1, "start_wave": 1},
     {"name": "acc2", "serial": "127.0.0.1:16416", "style": "balanced", "loot_priority": "balanced", "booster": "health",
-     "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1},
+     "skill_enabled": True, "skill_min_wave": 1, "start_wave": 1},
 ]
 
 # ---- colors ----
@@ -635,7 +635,7 @@ class App(tk.Tk):
             if any(a.name == n for a in self.accts) or not n.replace("_", "").replace("-", "").isalnum():
                 return messagebox.showwarning("Invalid name", "The name is already used or contains unsupported characters (use letters, digits, - and _).", parent=win)
             spec = {"name": n, "serial": s, "style": "balanced", "loot_priority": "balanced", "booster": "health",
-                    "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1}
+                    "skill_enabled": True, "skill_min_wave": 1, "start_wave": 1}
             self.accts.append(Acct(spec, self))
             self.persist()
             self.rebuild_cards()

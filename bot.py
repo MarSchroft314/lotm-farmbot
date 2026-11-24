@@ -17,6 +17,7 @@ import numpy as np
 from vision import analyze, draw_debug, classify_screen, reset_strip
 from planner import Planner, PlanCfg, make_cfg
 from tracker import CamTracker, PickupMemory, ChestMemory, MapBounds, BulletFilter, ObstacleMemory
+from observer import RoundObserver
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = HERE                     # folder for debug / unknown / snap images (one folder per window when running multiple accounts)
@@ -267,10 +268,10 @@ def load_cfg(path):
            "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "next_loot_grace": 2.5,
            "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
            "booster": "health",
-           # bottom-right skill: tap when the swarm is large enough, after wave `skill_min_wave`, and off cooldown
-           "skill_enabled": True, "skill_btn": [0.131, 0.204],   # distance from right / bottom edge, as a fraction of screen WIDTH
-           "skill_min_wave": 9, "start_wave": 1, "skill_min_enemies": 8, "skill_radius": 260,
-           "skill_cooldown": 15.0,
+           # bottom-right skill (Gale Volley): tap when visually charged, enemies near, from wave `skill_min_wave`
+           "skill_enabled": True, "skill_btn": [0.137, 0.168],   # distance from right / bottom edge, as a fraction of screen WIDTH
+           "skill_min_wave": 1, "start_wave": 1, "skill_min_enemies": 3, "skill_radius": 260,
+           "skill_cooldown": 4.0,
            # low waves (< bold_below_wave) have weak enemies -> dare to pick up XP/items close to the swarm; 0 = off
            "bold_below_wave": 16}
     if os.path.exists(path):
@@ -322,7 +323,7 @@ class Stat:
         self.skills = 0
 
 
-def handle_screen(adb, scr, W, H, st, cfg, now):
+def handle_screen(adb, scr, W, H, st, cfg, now, obs=None, img=None):
     """Death / leave / menu dialogs. Returns True if handled (or waiting for cooldown)."""
     if now - st.last_dialog < cfg["dialog_cooldown"]:
         return True
@@ -338,6 +339,10 @@ def handle_screen(adb, scr, W, H, st, cfg, now):
         return True
     if scr.revive is not None:                      # "YOU FELL" dialog: do NOT tap watch-ad
         if scr.giveup is not None:
+            if obs is not None:
+                smsg = obs.study_round(reason="death", img=img)
+                if smsg:
+                    print(smsg)
             tap(scr.giveup, "GIVE UP")
             st.last_giveup = time.time()
             st.runs += 1
@@ -349,6 +354,8 @@ def handle_screen(adb, scr, W, H, st, cfg, now):
         tap(scr.leave, "LEAVE")
         return True
     if scr.gold is not None:                        # BEGIN AT WAVE 1 / large gold button
+        if obs is not None:
+            obs.start_round(time.time())
         tap(scr.gold, "gold button (BEGIN / continue)")
         st.run_t0 = time.time()
         st.nexts = 0
@@ -369,6 +376,8 @@ def cmd_run(args):
     if W != 720:
         print("  (hint: set MuMu to 720x1280 for the lightest load)")
     time.sleep(3)
+    base_cfg = make_cfg(cfg.get("style", "balanced"))
+    base_cfg.loot_priority = cfg.get("loot_priority", "balanced")
     pl = Planner(make_cfg(cfg.get("style", "balanced")))
     pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
     print(f"Play style: {cfg.get('style', 'balanced')} | Loot: {pl.cfg.loot_priority} (safe / balanced / greedy in config.json)")
@@ -383,6 +392,11 @@ def cmd_run(args):
     mb = MapBounds()
     bf = BulletFilter()
     om = ObstacleMemory()
+    obs = RoundObserver(WORK, style=cfg.get("style", "balanced"))
+    obs.start_round(time.time())
+    prev_collected = 0
+    last_adapt_wave = None
+    last_img, last_sc = None, None
     last_v = None
     mh = collections.deque()
     last_stuck = 0.0
@@ -402,15 +416,20 @@ def cmd_run(args):
             img = adb.screencap()
             if img is None:
                 continue
+            last_img = img
             now = time.time()
             hook.frame(st, cfg, now)
             ch = hook.reload_cfg(cfg)
             if "style" in ch:
+                base_cfg = make_cfg(cfg.get("style", "balanced"))
+                base_cfg.loot_priority = cfg.get("loot_priority", "balanced")
                 pl = Planner(make_cfg(cfg.get("style", "balanced")))
                 pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
+                last_adapt_wave = None
                 print("New play style:", cfg.get("style"))
             if "loot_priority" in ch:
-                pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
+                base_cfg.loot_priority = cfg.get("loot_priority", "balanced")
+                pl.cfg.loot_priority = base_cfg.loot_priority
                 print("New loot priority:", pl.cfg.loot_priority)
             if "booster" in ch:
                 prefer = (cfg.get("booster", "health"),)
@@ -424,18 +443,22 @@ def cmd_run(args):
                 adb.release()
                 no_hud_since = None
                 cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
-                if not handle_screen(adb, scr, W, H, st, cfg, now):
+                prev_collected = 0
+                last_adapt_wave = None
+                if not handle_screen(adb, scr, W, H, st, cfg, now, obs=obs, img=img):
                     time.sleep(0.5)
                 time.sleep(0.4)
                 continue
 
             sc = analyze(img)
+            last_sc = sc
             hook.live(img, sc)
             if not sc.hud_ok:
                 hook.state, hook.mode = "menu", "no HUD"
                 no_hud_since = no_hud_since or now
                 adb.release()
                 cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
+                prev_collected = 0
                 if now - no_hud_since > cfg["menu_timeout"]:
                     if st.unknown_saved < 6:
                         fn = os.path.join(WORK, f"unknown_{int(now)}.png")
@@ -451,19 +474,24 @@ def cmd_run(args):
             no_hud_since = None
             nohud_sleep = 1.0
 
-            # --- camera + remember dropped XP/items (even those that drifted off screen) ---
+            # --- camera + remember dropped XP/items/hearts (even those that drifted off screen) ---
             cam.update(sc.track_gray)
             if adb.down and not cam.ok:
                 bad_cam += 1
                 if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
                     mem.reset()
+                    prev_collected = 0
                     cmem.reset(); mb.reset(); om.reset()
                     bad_cam = 0
             elif cam.ok:
                 bad_cam = 0
-            vis = np.vstack([sc.gems, sc.items]) if len(sc.items) else sc.gems
-            kinds = ["xp"] * len(sc.gems) + ["gold"] * len(sc.items)
+            hearts = getattr(sc, "hearts", np.zeros((0, 2)))
+            vis_parts = [arr_ for arr_ in (sc.gems, sc.items, hearts) if len(arr_)]
+            vis = np.vstack(vis_parts) if vis_parts else np.zeros((0, 2))
+            kinds = ["xp"] * len(sc.gems) + ["gold"] * len(sc.items) + ["heart"] * len(hearts)
             mem.update(vis, cam.C, sc.player, sc.size, now, kinds=kinds)
+            d_coll = max(0, mem.collected - prev_collected)
+            prev_collected = mem.collected
             sc.cam = cam.C.copy()
             sc.gems_mem, sc.gems_kinds = mem.screen_items(cam.C)
             cmem.update([(sc.chest, sc.chest_src)] if sc.chest is not None else [], cam.C, sc.player, sc.size, now)
@@ -473,6 +501,13 @@ def cmd_run(args):
             sc.bounds = mb.screen(cam.C)
             bf.filter(sc, cam.C, cam.ok, now)
             sc.obstacles = om.screen_positions(cam.C, now)
+
+            wave = int(cfg["start_wave"]) + st.nexts
+            if wave != last_adapt_wave:
+                last_adapt_wave = wave
+                amsg = obs.apply_to_planner(pl, base_cfg, wave, cfg.get("style", "balanced"))
+                if amsg:
+                    print(amsg)
 
             # --- Next Wave: short safe sweep for nearby loot if healthy, otherwise move away from enemies and tap ---
             go_far = False
@@ -528,20 +563,25 @@ def cmd_run(args):
                 pl.flip(now)
                 print(f"[{time.strftime('%H:%M:%S')}] STUCK -> remembering obstacle, sliding sideways")
 
-            # --- bottom-right skill: big enough swarm + enough waves + off cooldown -> tap ---
-            if cfg["skill_enabled"] and now - st.last_skill >= cfg["skill_cooldown"]:
-                wave = cfg["start_wave"] + st.nexts
+            # --- bottom-right skill (Gale Volley): tap when visually ready + enemies/boss near + off cooldown ---
+            if cfg["skill_enabled"] and now - st.last_skill >= cfg["skill_cooldown"] and wave >= cfg["skill_min_wave"]:
                 d = sc.mm_dots
                 near = int((np.hypot(d[:, 0] - sc.player[0], d[:, 1] - sc.player[1]) <= cfg["skill_radius"]).sum()) if len(d) else 0
-                if wave >= cfg["skill_min_wave"] and near >= cfg["skill_min_enemies"]:
+                low_hp_trig = (sc.hp_frac is not None and sc.hp_frac < 0.65 and near >= 2)
+                if sc.skill_ready and (near >= cfg["skill_min_enemies"] or len(sc.enemies) >= 18 or sc.boss is not None or low_hp_trig):
                     adb.tap(W - cfg["skill_btn"][0] * W, H - cfg["skill_btn"][1] * W)
                     st.last_skill = time.time()
                     st.skills += 1
-                    print(f"[{time.strftime('%H:%M:%S')}] tap SKILL (#{st.skills}) wave~{wave}, {near} enemies near")
+                    chg = int(round((sc.skill_charge or 0.0) * 100))
+                    print(f"[{time.strftime('%H:%M:%S')}] tap GALE VOLLEY (#{st.skills}) wave~{wave}, near={near}, charge={chg}%")
+                    lmsg = obs.observe(img, sc, pl, wave, now, skill_cast=True, collected_delta=d_coll, mode=hook.mode)
+                    if lmsg:
+                        print(lmsg)
                     continue
 
             hook.state = "game"
-            pl.bold = cfg["bold_below_wave"] > 0 and (cfg["start_wave"] + st.nexts) < cfg["bold_below_wave"]
+            bold_cap = cfg["bold_below_wave"] if cfg.get("style") == "greedy" else min(cfg["bold_below_wave"], obs.bold_cap_wave(cfg["bold_below_wave"]))
+            pl.bold = cfg["bold_below_wave"] > 0 and wave < bold_cap
             v, mode = pl.plan(sc, now, go_far=go_far)
             if pl.loot_giveup_pos is not None:
                 mem.blacklist_near(pl.loot_giveup_pos, cam.C, now)
@@ -552,20 +592,31 @@ def cmd_run(args):
                 v = esc_v                                   # sliding out of the stuck spot
                 mode += "!slide"
             hook.mode = mode
+            lmsg = obs.observe(img, sc, pl, wave, now, skill_cast=False, collected_delta=d_coll, mode=mode)
+            if lmsg:
+                print(lmsg)
             last_v = None if v is None else np.asarray(v, float)
             if v is None:
                 adb.release()
             else:
                 adb.hold(ax, ay, ax + v[0] * rad, ay + v[1] * rad, urgent=pl.urgent)
             if now - last_log > 6:
+                sk_s = "RDY" if sc.skill_ready else (f"{int(round(sc.skill_charge * 100))}%" if sc.skill_charge is not None else "-")
                 print(f"[{time.strftime('%H:%M:%S')}] {mode:18s} enemies={len(sc.enemies):3d} bullets={len(sc.bullets)} "
-                      f"items={len(sc.gems) + len(sc.items)}/{pl.gem_n}chests={len(sc.chest_mem) if sc.chest_mem is not None else 0}{'*' if sc.chest is not None else ''} boss={'Y' if sc.boss is not None else '-'} "
+                      f"items={len(sc.gems) + len(sc.items) + len(hearts)}/{pl.gem_n} sk={sk_s} "
+                      f"chests={len(sc.chest_mem) if sc.chest_mem is not None else 0}{'*' if sc.chest is not None else ''} boss={'Y' if sc.boss is not None else '-'} "
                       f"pending={adb.pending}")
                 last_log = now
             time.sleep(max(0.0, cfg["tick"] * (0.5 if pl.urgent else 1.0) - (time.time() - t0)))
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            smsg = obs.study_round(reason="stop", img=last_img, sc=last_sc)
+            if smsg:
+                print(smsg)
+        except Exception:
+            pass
         try:
             adb.release()
         except BaseException:

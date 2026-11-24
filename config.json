@@ -17,13 +17,13 @@
   "booster": "health",
   "skill_enabled": true,
   "skill_btn": [
-    0.131,
-    0.204
+    0.137,
+    0.168
   ],
-  "skill_min_wave": 9,
+  "skill_min_wave": 1,
   "start_wave": 1,
-  "skill_min_enemies": 8,
+  "skill_min_enemies": 3,
   "skill_radius": 260,
-  "skill_cooldown": 15.0,
+  "skill_cooldown": 4.0,
   "bold_below_wave": 16
 }

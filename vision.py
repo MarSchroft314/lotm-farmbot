@@ -99,7 +99,10 @@ class Scene:
     fire: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))   # fireball candidates: (x, y, area); the bot filters them by motion
     mm_dots: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # each red minimap dot = 1 enemy (ref screen coordinates, may be off-screen)
     chest_mem: np.ndarray | None = None   # remembered/confirmed chest (including off-screen), ref screen coordinates
-    gems_kinds: list = field(default_factory=list)   # kind ("xp" | "gold") aligned with gems_mem
+    gems_kinds: list = field(default_factory=list)   # kind ("xp" | "gold" | "heart") aligned with gems_mem
+    hearts: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # red heart healing pickups (ref)
+    skill_charge: float | None = None # Gale Volley purple ring fill ratio (0..1)
+    skill_ready: bool = False         # True when Gale Volley ring is charged >= 90%
 
 
 def _components(mask, min_area=3):
@@ -135,6 +138,24 @@ def detect_hud(img, hsv, cfg):
         if cand:
             mm = tuple(float(v) for v in cand[0])
     return hp, mm
+
+def detect_skill_charge(hsv, w, h, skill_btn=(0.137, 0.168)):
+    """Sample 36 angles along the Gale Volley circular ring in bottom-right corner. Returns (charge 0..1, ready bool)."""
+    cx = w - skill_btn[0] * w
+    cy = h - skill_btn[1] * w
+    r = 0.086 * w
+    lit = 0
+    for k in range(36):
+        ang = k * (2.0 * np.pi / 36.0)
+        px = int(round(cx + r * np.cos(ang)))
+        py = int(round(cy + r * np.sin(ang)))
+        if 0 <= px < w and 0 <= py < h:
+            patch = hsv[max(0, py - 1):min(h, py + 2), max(0, px - 1):min(w, px + 2)]
+            if ((patch[:, :, 0] >= 110) & (patch[:, :, 0] <= 150) & (patch[:, :, 1] >= 50) & (patch[:, :, 2] >= 155)).any():
+                lit += 1
+    charge = lit / 36.0
+    return charge, charge >= 0.90
+
 
 def minimap_enemies(img, hsv, mm_c, player, cfg):
     """Read enemies from the minimap: red dot = enemy, white dot = player, rectangle frame = screen extent.
@@ -300,22 +321,39 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
         bullets.append(head if cm.sum() >= 3 else bct[i])
         bullet_dirs.append(d)
         bullet_core.append(bool(cm.sum() >= 3))
-    # --- experience: teal-blue diamonds. Distant items are dark (V~90) so the brightness threshold is low (previously
-    #     it required V>150 so XP at the screen edge was never seen). Filter by shape to avoid confusion with glowing mushrooms. ---
+    # --- experience: teal-blue diamonds + merged XP piles ---
     teal = ((hh >= 66) & (hh <= 96) & (ss > 110) & (vv > 55)).astype(np.uint8) * 255
     teal &= play
     gems = []
-    for x, y, bw, bh, a, c in _components(teal, 8):
+    nlab_g, lab_g, gst, gct = cv2.connectedComponentsWithStats(teal, connectivity=8)
+    for i in range(1, nlab_g):
+        x, y, bw, bh, a = [int(v) for v in gst[i]]
+        if a < 8:
+            continue
         if 3 <= bw <= 16 and 3 <= bh <= 18 and 0.5 <= bw / bh <= 2.0 and a >= 0.4 * bw * bh:
-            gems.append(c)
-    # --- dropped items (orange coins): small round dots ---
+            gems.append(gct[i])
+        elif bw <= 52 and bh <= 52 and (bw > 16 or bh > 18) and a >= 35 and a >= 0.25 * bw * bh:
+            comp = lab_g[y:y + bh, x:x + bw] == i
+            for ty in range(0, bh, 10):
+                for tx in range(0, bw, 10):
+                    sub = comp[ty:ty + 10, tx:tx + 10]
+                    if int(sub.sum()) >= 10:
+                        cy_, cx_ = np.nonzero(sub)
+                        gems.append(np.array([x + tx + float(cx_.mean()), y + ty + float(cy_.mean())]))
+    # --- dropped items (gold coins: both round face-on and narrow spinning oval) ---
     coin = ((hh >= 12) & (hh <= 26) & (ss > 95) & (ss < 235) & (vv > 58)).astype(np.uint8) * 255
     coin &= play
-    coin = cv2.morphologyEx(coin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    coin = cv2.morphologyEx(coin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2)))
     items = []
-    for x, y, bw, bh, a, c in _components(coin, 12):
-        if 5 <= bw <= 13 and 5 <= bh <= 13 and 0.75 <= bw / bh <= 1.35 and a >= 0.62 * bw * bh:
+    for x, y, bw, bh, a, c in _components(coin, 10):
+        if 3 <= bw <= 14 and 5 <= bh <= 14 and 0.35 <= bw / bh <= 1.4 and a >= 0.52 * bw * bh:
             items.append(c)
+    # --- healing pickups (red hearts): round/compact red blocks, avoiding narrow health bars & bright darts ---
+    heart_m = (((hh <= 8) | (hh >= 170)) & (ss > 90) & (ss < 230) & (vv > 65) & (vv < 210)).astype(np.uint8) * 255 & play
+    hearts = []
+    for x, y, bw, bh, a, c in _components(heart_m, 22):
+        if 7 <= bw <= 16 and 7 <= bh <= 16 and 0.75 <= bw / bh <= 1.35 and a >= 0.50 * bw * bh:
+            hearts.append(c)
     # --- fireballs (Fire Spirit...): small bright orange blobs. Candidates only: a real fireball must MOVE fast (checked by BulletFilter),
     #     coins / torches / stationary background fire are rejected there. The character's own spell glow (large orange ring) is rejected as too large. ---
     fire_m = ((((hh >= 3) & (hh <= 28) & (ss >= 100) & (vv >= 200)).astype(np.uint8)) * 255) & play
@@ -387,6 +425,11 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
     sc.mm_dots = mm_dots
     sc.fire = np.array(fire, dtype=float).reshape(-1, 3)
     sc.bullet_core = np.array(bullet_core, dtype=bool)
+    sc.hearts = arr(hearts)
+    if hud_ok:
+        sc.skill_charge, sc.skill_ready = detect_skill_charge(hsv, w, h)
+    else:
+        sc.skill_charge, sc.skill_ready = None, False
     return sc
 
 
@@ -398,6 +441,7 @@ def draw_debug(bgr, sc: Scene):
     for b in sc.bullets: cv2.circle(out, tuple(int(v) for v in b), 6, (255, 0, 255), 1)
     for g in sc.gems: cv2.circle(out, tuple(int(v) for v in g), 6, (0, 255, 0), 1)
     for g in sc.items: cv2.circle(out, tuple(int(v) for v in g), 6, (0, 215, 255), 1)
+    for h_pt in getattr(sc, "hearts", []): cv2.circle(out, tuple(int(v) for v in h_pt), 6, (120, 80, 255), 1)
     if sc.gems_mem is not None:                       # remembered items: blue dot at the edge if off-screen
         for g in sc.gems_mem:
             x = min(max(g[0], 4), out.shape[1] - 5); y = min(max(g[1], 230), out.shape[0] - 5)
@@ -413,7 +457,8 @@ def draw_debug(bgr, sc: Scene):
     if sc.chest is not None:
         cv2.rectangle(out, (int(sc.chest[0]) - 20, int(sc.chest[1]) - 16),
                       (int(sc.chest[0]) + 20, int(sc.chest[1]) + 16), (0, 215, 255), 2)
-    txt = f"E{len(sc.enemies)} B{len(sc.bullets)} G{len(sc.gems)} hp={sc.hp_frac and round(sc.hp_frac,2)} hud={sc.hud_ok}"
+    sk = "SK=RDY" if sc.skill_ready else (f"SK={int(sc.skill_charge*100)}%" if sc.skill_charge is not None else "SK=-")
+    txt = f"E{len(sc.enemies)} B{len(sc.bullets)} G{len(sc.gems)} hp={sc.hp_frac and round(sc.hp_frac,2)} {sk}"
     cv2.putText(out, txt, (5, 235), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
     return out
 

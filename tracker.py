@@ -34,20 +34,25 @@ class CamTracker:
         return self.shift
 
 
-class PickupMemory:
-    """Remembers XP / coins. Each entry: [world_x, world_y, missed_frames, last_seen, kind]."""
+_KIND_PRIO = {"xp": 0, "gold": 1, "heart": 2}
 
-    def __init__(self, max_age=45.0, merge=14.0, miss_max=5, reach=22.0):
+
+class PickupMemory:
+    """Remembers XP / coins / hearts. Each entry: [world_x, world_y, missed_frames, last_seen, kind]."""
+
+    def __init__(self, max_age=45.0, merge=14.0, miss_max=5, reach=10.0):
         self.items = []
         self.black = []          # [(x, y, expiry)]
         self.max_age = max_age
         self.merge = merge
         self.miss_max = miss_max
         self.reach = reach
+        self.collected = 0
 
     def reset(self):
         self.items = []
         self.black = []
+        self.collected = 0
 
     def blacklist_near(self, screen_pos, C, now, secs=20.0):
         wp = np.asarray(screen_pos, float) + C
@@ -74,17 +79,20 @@ class PickupMemory:
                 used.add(len(self.items) - 1)
             else:
                 old_k = self.items[best][4] if len(self.items[best]) > 4 else "xp"
-                merged_k = "gold" if (old_k == "gold" or k == "gold") else k
+                merged_k = k if _KIND_PRIO.get(k, 0) >= _KIND_PRIO.get(old_k, 0) else old_k
                 self.items[best] = [wp[0], wp[1], 0, now, merged_k]
                 used.add(best)
         keep = []
         for i, it in enumerate(self.items):
             sx, sy = it[0] - C[0], it[1] - C[1]
             near_player = np.hypot(sx - player[0], sy - player[1]) < self.reach   # already picked up
+            if near_player:
+                self.collected += 1
+                continue
             in_view = 10 < sx < w - 10 and view_top < sy < h - view_bottom_margin
             if i not in used and in_view:
                 it[2] += 1                                                    # should have been visible but is not
-            if near_player or it[2] >= self.miss_max or now - it[3] > self.max_age:
+            if it[2] >= self.miss_max or now - it[3] > self.max_age:
                 continue
             keep.append(it)
         self.items = keep
