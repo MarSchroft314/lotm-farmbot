@@ -38,16 +38,25 @@ _KIND_PRIO = {"xp": 0, "gold": 1, "heart": 2}
 
 
 class PickupMemory:
-    """Remembers XP / coins / hearts. Each entry: [world_x, world_y, missed_frames, last_seen, kind]."""
+    """Remembers XP / coins / hearts. Each entry: [world_x, world_y, missed_frames, last_seen, kind, last_sx, last_sy]."""
 
     def __init__(self, max_age=15.0, merge=14.0, miss_max=2, reach=10.0):
         self.items = []
         self.black = []          # [(x, y, expiry)]
         self.max_age = max_age
         self.merge = merge
-        self.miss_max = miss_max
         self.reach = reach
+        self.miss_max = miss_max
         self.collected = 0
+
+    @staticmethod
+    def _seg_dist(ax, ay, bx, by, px, py):
+        abx, aby = bx - ax, by - ay
+        l2 = abx * abx + aby * aby
+        if l2 <= 1e-6:
+            return float(np.hypot(px - ax, py - ay))
+        t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / l2))
+        return float(np.hypot(px - (ax + t * abx), py - (ay + t * aby)))
 
     def reset(self):
         self.items = []
@@ -75,25 +84,36 @@ class PickupMemory:
                 if d < bd:
                     best, bd = i, d
             if best is None:
-                self.items.append([wp[0], wp[1], 0, now, k])
+                self.items.append([wp[0], wp[1], 0, now, k, float(p[0]), float(p[1])])
                 used.add(len(self.items) - 1)
             else:
                 old_k = self.items[best][4] if len(self.items[best]) > 4 else "xp"
                 merged_k = k if _KIND_PRIO.get(k, 0) >= _KIND_PRIO.get(old_k, 0) else old_k
-                self.items[best] = [wp[0], wp[1], 0, now, merged_k]
+                self.items[best] = [wp[0], wp[1], 0, now, merged_k, float(p[0]), float(p[1])]
                 used.add(best)
         keep = []
         for i, it in enumerate(self.items):
             sx, sy = it[0] - C[0], it[1] - C[1]
-            near_player = np.hypot(sx - player[0], sy - player[1]) < self.reach   # already picked up
-            if near_player:
-                self.collected += 1
-                continue
-            in_view = 10 < sx < w - 10 and view_top < sy < h - view_bottom_margin
-            if i not in used and in_view:
-                it[2] += 1                                                    # should have been visible but is not
-            if it[2] >= self.miss_max or now - it[3] > self.max_age:
-                continue
+            d_now = float(np.hypot(sx - player[0], sy - player[1]))
+            if i in used:
+                if d_now < 8.0:
+                    self.collected += 1
+                    continue
+                it[5], it[6] = sx, sy
+            else:
+                lsx, lsy = (it[5], it[6]) if len(it) >= 7 else (sx, sy)
+                if d_now < 28.0 or self._seg_dist(lsx, lsy, sx, sy, player[0], player[1]) < 26.0:
+                    self.collected += 1
+                    continue
+                in_view = 10 < sx < w - 10 and view_top < sy < h - view_bottom_margin
+                if in_view:
+                    it[2] += 1                                                # should have been visible but is not
+                if it[2] >= self.miss_max or now - it[3] > self.max_age:
+                    continue
+                if len(it) >= 7:
+                    it[5], it[6] = sx, sy
+                else:
+                    it.extend([sx, sy])
             keep.append(it)
         self.items = keep
 

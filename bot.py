@@ -240,9 +240,9 @@ class Adb:
             if self.pending >= 1:
                 return
             if not self.down:
-                self._w(f"input motionevent DOWN {int(ax)} {int(ay)}")
+                self._w(f"input motionevent DOWN {int(ax)} {int(ay)}; input motionevent MOVE {tgt[0]} {tgt[1]}")
                 self.down = True
-                self.last = (int(ax), int(ay))
+                self.last = tgt
                 return
             if tgt == self.last or time.time() - self.last_send < (0.08 if urgent else self.move_interval):
                 return
@@ -265,7 +265,7 @@ class Adb:
 
 def load_cfg(path):
     cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
-           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "next_loot_grace": 8.0,
+           "restart_tap": None, "far_timeout": 5.0, "tap_next_wave": False, "next_cooldown": 4.0, "next_loot_grace": 8.0,
            "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
            "booster": "health",
            # bottom-right skill (Gale Volley): tap when visually charged, enemies near, from wave `skill_min_wave`
@@ -315,12 +315,25 @@ class Stat:
         self.t0 = time.time()
         self.run_t0 = time.time()
         self.runs = 0
-        self.nexts = 0           # number of Next Wave taps in the current run
+        self.nexts = 0           # wave advances in the current run
+        self.next_armed = False
+        self.next_seen_n = 0
+        self.next_gone_n = 0
+        self.last_wave_adv = time.time()
+        self.last_pick_wave_ts = -99.0
         self.last_giveup = -99.0
         self.last_dialog = 0.0
         self.unknown_saved = 0
         self.last_skill = -999.0
         self.skills = 0
+
+    def reset_wave_state(self, now=None):
+        self.nexts = 0
+        self.next_armed = False
+        self.next_seen_n = 0
+        self.next_gone_n = 0
+        self.last_wave_adv = time.time() if now is None else now
+        self.last_pick_wave_ts = -99.0
 
 
 def handle_screen(adb, scr, W, H, st, cfg, now, obs=None, img=None):
@@ -336,6 +349,13 @@ def handle_screen(adb, scr, W, H, st, cfg, now, obs=None, img=None):
 
     if scr.pick is not None:                        # screen to pick 1 of 4 cards after wave 10/20/...
         tap(scr.pick, f"card {scr.pick_name.upper()} ({scr.n_cards} cards)")
+        if now - st.last_pick_wave_ts > 20.0:
+            st.nexts += 1
+            st.next_armed = False
+            st.next_seen_n = 0
+            st.next_gone_n = 0
+            st.last_wave_adv = now
+            st.last_pick_wave_ts = now
         return True
     if scr.revive is not None:                      # "YOU FELL" dialog: do NOT tap watch-ad
         if scr.giveup is not None:
@@ -346,8 +366,9 @@ def handle_screen(adb, scr, W, H, st, cfg, now, obs=None, img=None):
             tap(scr.giveup, "GIVE UP")
             st.last_giveup = time.time()
             st.runs += 1
-            print(f"    run #{st.runs} ended after {int(time.time() - st.run_t0)}s, Next Wave tapped {st.nexts} times")
-            st.nexts = 0
+            waves_done = st.nexts
+            print(f"    run #{st.runs} ended after {int(time.time() - st.run_t0)}s, waves cleared: {waves_done}")
+            st.reset_wave_state(now)
             st.last_skill = -999.0
         return True
     if scr.leave is not None:
@@ -358,7 +379,7 @@ def handle_screen(adb, scr, W, H, st, cfg, now, obs=None, img=None):
             obs.start_round(time.time())
         tap(scr.gold, "gold button (BEGIN / continue)")
         st.run_t0 = time.time()
-        st.nexts = 0
+        st.reset_wave_state(now)
         st.last_skill = -999.0
         return True
     if scr.giveup is not None and now - st.last_giveup < 40:    # dialog after GIVE UP (brown button)
@@ -442,7 +463,7 @@ def cmd_run(args):
                 hook.live(img)
                 adb.release()
                 no_hud_since = None
-                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
+                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                 prev_collected = 0
                 last_adapt_wave = None
                 if not handle_screen(adb, scr, W, H, st, cfg, now, obs=obs, img=img):
@@ -457,7 +478,7 @@ def cmd_run(args):
                 hook.state, hook.mode = "menu", "no HUD"
                 no_hud_since = no_hud_since or now
                 adb.release()
-                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
+                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                 prev_collected = 0
                 if now - no_hud_since > cfg["menu_timeout"]:
                     if st.unknown_saved < 6:
@@ -481,7 +502,7 @@ def cmd_run(args):
                 if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
                     mem.reset()
                     prev_collected = 0
-                    cmem.reset(); mb.reset(); om.reset()
+                    cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                     bad_cam = 0
             elif cam.ok:
                 bad_cam = 0
@@ -503,49 +524,68 @@ def cmd_run(args):
             bf.filter(sc, cam.C, cam.ok, now)
             sc.obstacles = om.screen_positions(cam.C, now)
 
+            # --- Next Wave: by default never tap Continue early; gather remaining loot and let the timer advance the wave ---
+            go_far = False
+            if cfg.get("tap_next_wave", False):
+                if sc.next_btn and now - last_next > cfg["next_cooldown"]:
+                    next_seen_since = next_seen_since or now
+                    sweep_nearby = False
+                    is_lf = (pl.cfg.loot_priority == "loot_first")
+                    grace = max(cfg["next_loot_grace"], 12.0) if is_lf else cfg["next_loot_grace"]
+                    sweep_r = 380.0 if is_lf else 260.0
+                    max_gd = 0.9 if is_lf else 0.8
+                    if (now - next_seen_since < grace
+                            and (sc.hp_frac is None or sc.hp_frac >= pl.cfg.hp_bold_min)
+                            and len(vis)):
+                        dists_v = np.linalg.norm(vis - sc.player, axis=1)
+                        near_v = vis[dists_v < sweep_r]
+                        if len(near_v):
+                            min_gd = float(pl.danger_at(sc, near_v, sc.enemies).min())
+                            min_ed = float(np.linalg.norm(sc.enemies - sc.player, axis=1).min()) if len(sc.enemies) else 1e9
+                            if (len(sc.enemies) < 10 or min_ed > 110.0) and min_gd < max_gd:
+                                sweep_nearby = True
+                    if sweep_nearby:
+                        far_since = None
+                    else:
+                        far_since = far_since or now
+                        P = sc.player
+                        cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
+                        far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
+                        if far_enough or now - far_since > cfg["far_timeout"]:
+                            adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
+                            st.nexts += 1
+                            print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
+                            last_next, far_since, next_seen_since = now, None, None
+                            continue
+                        go_far = True
+                else:
+                    far_since = None
+                    next_seen_since = None
+            else:
+                far_since = None
+                next_seen_since = None
+                if sc.next_btn is not None:
+                    st.next_seen_n += 1
+                    st.next_gone_n = 0
+                    if st.next_seen_n >= 3:
+                        st.next_armed = True
+                else:
+                    st.next_seen_n = 0
+                    if st.next_armed:
+                        st.next_gone_n += 1
+                        if st.next_gone_n >= 3 and now - st.last_wave_adv > 8.0:
+                            st.nexts += 1
+                            st.next_armed = False
+                            st.next_gone_n = 0
+                            st.last_wave_adv = now
+                            print(f"[{time.strftime('%H:%M:%S')}] wave -> {int(cfg['start_wave']) + st.nexts} (auto-continued)")
+
             wave = int(cfg["start_wave"]) + st.nexts
             if wave != last_adapt_wave:
                 last_adapt_wave = wave
                 amsg = obs.apply_to_planner(pl, base_cfg, wave, cfg.get("style", "balanced"))
                 if amsg:
                     print(amsg)
-
-            # --- Next Wave: short safe sweep for nearby loot if healthy, otherwise move away from enemies and tap ---
-            go_far = False
-            if sc.next_btn and now - last_next > cfg["next_cooldown"]:
-                next_seen_since = next_seen_since or now
-                sweep_nearby = False
-                is_lf = (pl.cfg.loot_priority == "loot_first")
-                grace = max(cfg["next_loot_grace"], 12.0) if is_lf else cfg["next_loot_grace"]
-                sweep_r = 380.0 if is_lf else 260.0
-                max_gd = 0.9 if is_lf else 0.8
-                if (now - next_seen_since < grace
-                        and (sc.hp_frac is None or sc.hp_frac >= pl.cfg.hp_bold_min)
-                        and len(vis)):
-                    dists_v = np.linalg.norm(vis - sc.player, axis=1)
-                    near_v = vis[dists_v < sweep_r]
-                    if len(near_v):
-                        min_gd = float(pl.danger_at(sc, near_v, sc.enemies).min())
-                        min_ed = float(np.linalg.norm(sc.enemies - sc.player, axis=1).min()) if len(sc.enemies) else 1e9
-                        if (len(sc.enemies) < 10 or min_ed > 110.0) and min_gd < max_gd:
-                            sweep_nearby = True
-                if sweep_nearby:
-                    far_since = None
-                else:
-                    far_since = far_since or now
-                    P = sc.player
-                    cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
-                    far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
-                    if far_enough or now - far_since > cfg["far_timeout"]:
-                        adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
-                        st.nexts += 1
-                        print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
-                        last_next, far_since, next_seen_since = now, None, None
-                        continue
-                    go_far = True
-            else:
-                far_since = None
-                next_seen_since = None
 
             # --- stuck: pushing the joystick for ~1s but the background barely moves (rock, crystal, corner, blocked by enemies) ---
             if adb.down and cam.ok and last_v is not None:
@@ -573,7 +613,7 @@ def cmd_run(args):
                 d = sc.mm_dots
                 near = int((np.hypot(d[:, 0] - sc.player[0], d[:, 1] - sc.player[1]) <= cfg["skill_radius"]).sum()) if len(d) else 0
                 low_hp_trig = (sc.hp_frac is not None and sc.hp_frac < 0.65 and near >= 2)
-                if sc.skill_ready and (near >= cfg["skill_min_enemies"] or len(sc.enemies) >= 18 or sc.boss is not None or low_hp_trig):
+                if sc.skill_ready and (near >= cfg["skill_min_enemies"] or sc.boss is not None or low_hp_trig):
                     adb.tap(W - cfg["skill_btn"][0] * W, H - cfg["skill_btn"][1] * W)
                     st.last_skill = time.time()
                     st.skills += 1
@@ -604,7 +644,10 @@ def cmd_run(args):
             if v is None:
                 adb.release()
             else:
-                adb.hold(ax, ay, ax + v[0] * rad, ay + v[1] * rad, urgent=pl.urgent)
+                close_loot = (pl.loot_dist is not None and pl.loot_dist < 32.0 and not pl.panic and not pl.urgent and len(sc.enemies) < 15)
+                fine_loot = (pl.loot_dist is not None and pl.loot_dist < 48.0 and not pl.panic)
+                rad_eff = rad * max(0.45, pl.loot_dist / 32.0) if close_loot else rad
+                adb.hold(ax, ay, ax + v[0] * rad_eff, ay + v[1] * rad_eff, urgent=pl.urgent or fine_loot)
             if now - last_log > 6:
                 sk_s = "RDY" if sc.skill_ready else (f"{int(round(sc.skill_charge * 100))}%" if sc.skill_charge is not None else "-")
                 print(f"[{time.strftime('%H:%M:%S')}] {mode:18s} enemies={len(sc.enemies):3d} bullets={len(sc.bullets)} "

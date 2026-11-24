@@ -149,10 +149,25 @@ class Planner:
         self.loot_giveup_pos = None
         self.gem_since = None
         self.gem_best_d = 1e9
+        self.loot_dist = None
+        self.combat_pos = None
+        self.sweep_since = None
+        self.sweep_idx = 0
         self._base_vals = {
             k: getattr(cfg, k)
             for k in ("R_horde", "w_contact", "gem_safe", "w_line", "w_bullet", "urgent_dist", "R_boss", "zone_margin")
         }
+
+    def reset_run(self):
+        self.gem_target = None
+        self.gem_since = None
+        self.gem_best_d = 1e9
+        self.goal_w = None
+        self.loot_dist = None
+        self.combat_pos = None
+        self.sweep_since = None
+        self.sweep_idx = 0
+        self.prev = None
 
     def apply_wave_adapt(self, adj: dict, base_cfg: PlanCfg | None = None):
         """Apply bounded per-wave learned offsets cleanly without mutating global PRESETS."""
@@ -343,7 +358,8 @@ class Planner:
 
         # score of each destination cell
         dd = np.hypot(cxg - P[0], cyg - P[1])
-        wbig = c.w_goal_big * (2.0 if go_far else 1.0)
+        lf_grid = (c.loot_priority == "loot_first" and len(self.targets) > 0 and not go_far)
+        wbig = c.w_goal_big * (2.0 if go_far else (0.45 if lf_grid else 1.0))
         score = (-c.w_goal_near * near - wbig * big - c.w_wall * wallpen - c.w_corner * corner
                  - c.w_extra_path * np.maximum(cost - dd, 0.0) / 100.0 - c.w_dist * dd / 100.0)
         if ctr is not None:
@@ -353,7 +369,11 @@ class Planner:
             if ctr[1] is not None:
                 score = score - w_ctr * np.abs(cyg - ctr[1]) / ctr[3]
         for pos, wt in self.targets:
-            score = score + wt * np.exp(-((cxg - pos[0]) ** 2 + (cyg - pos[1]) ** 2) / (2 * 13.0 ** 2))
+            d2_t = (cxg - pos[0]) ** 2 + (cyg - pos[1]) ** 2
+            if lf_grid:
+                score = score + wt * np.exp(-d2_t / (2 * 20.0 ** 2)) + 0.30 * wt * np.exp(-d2_t / (2 * 75.0 ** 2))
+            else:
+                score = score + wt * np.exp(-d2_t / (2 * 13.0 ** 2))
         cam = getattr(sc, "cam", None)
         if self.goal_w is not None:
             gs = self.goal_w - (cam if cam is not None else 0.0)
@@ -388,6 +408,8 @@ class Planner:
         c = self.cfg
         P = sc.player
         self._P = P
+        self.loot_dist = None
+        cam = getattr(sc, "cam", None)
         hp = getattr(sc, "hp_frac", None)
         safe_only = (c.loot_priority == "safe_only")
         loot_first = (c.loot_priority == "loot_first")
@@ -423,6 +445,9 @@ class Planner:
         self.prev_boss = (self._boss.copy(), now) if self._boss is not None else None
 
         E = sc.enemies
+        if cam is not None and (len(E) >= 3 or boss is not None):
+            cur_w = P + cam
+            self.combat_pos = cur_w.copy() if self.combat_pos is None else (0.85 * self.combat_pos + 0.15 * cur_w)
         if len(E) > 160:                      # reduce enemy points to go easy on the machine
             E = E[:: int(np.ceil(len(E) / 160))]
         has_horde = len(E) >= c.min_pts
@@ -489,11 +514,11 @@ class Planner:
         elif len(kinds) > len(G):
             kinds = kinds[:len(G)]
 
-        cam = getattr(sc, "cam", None)
         self.gem_n = len(G)
         allow_xp_gold = not low_hp_no_loot
         allow_heart = (hp is None or hp >= 0.15)
-        allow_loot = (not go_far) and (allow_xp_gold or allow_heart) and (not self.panic) and (not self.urgent) and (len(self.zones) == 0)
+        loot_blocked = ((here0 > c.panic_dens * 1.45) or (self.urgent and hp is not None and hp < 0.35)) if loot_first else (self.panic or self.urgent)
+        allow_loot = (not go_far) and (allow_xp_gold or allow_heart) and (not loot_blocked) and (len(self.zones) == 0)
         safe_cands = []
         bounds = getattr(sc, "bounds", None)
         if allow_loot and len(G):
@@ -505,6 +530,10 @@ class Planner:
                 g_safe, g_danger, g_path = c.bold_gem_safe, c.bold_gem_danger, c.bold_gem_path_max
             else:
                 g_safe, g_danger, g_path = c.gem_safe, 1.0, c.gem_path_max
+            if loot_first:
+                g_safe = 14.0 if bold else min(c.gem_safe, 36.0)
+                g_danger = max(c.bold_gem_danger if bold else 2.2, 3.2 if bold else 2.2)
+                g_path = max(c.bold_gem_path_max if bold else c.gem_path_max, 3.4 if bold else 2.4)
 
             valid_cands = []
             for g, kind, gd, vis in zip(G, kinds, gdanger, vis_flags):
@@ -579,7 +608,9 @@ class Planner:
 
         walkthrough = False
         direct_walk = False
+        aim_pt = None
         if best is not None:
+            self.loot_dist = float(best_dg)
             clump_d = float(np.linalg.norm(focal - P)) if focal is not None else 1e9
             pull = c.gem_pull_free if (boss is None and clump_d > R + 40) else c.gem_pull
             if bold:
@@ -588,7 +619,8 @@ class Planner:
                 pull *= 0.75
 
             aim_pt = best
-            cand_aim = best + self._unit(best - P) * c.loot_overshoot
+            eff_overshoot = 3.0 if best_dg < 24.0 else min(c.loot_overshoot, best_dg * 0.35)
+            cand_aim = best + self._unit(best - P) * eff_overshoot
             oob = False
             if self._void_at(sc.void, cand_aim[None, :])[0] > 0:
                 oob = True
@@ -598,14 +630,14 @@ class Planner:
                    (T_b is not None and cand_aim[1] < T_b + 10.0) or (B_b is not None and cand_aim[1] > B_b - 10.0):
                     oob = True
 
-            if loot_first and not go_far and not self.panic and not self.urgent:
+            if loot_first and not go_far and not loot_blocked:
                 if not oob:
                     aim_pt = cand_aim
                 walkthrough = True
-                want = max(pull, 3.8) * self._unit(aim_pt - P)
-                direct_walk = (len(sc.enemies) < 110 and boss is None and not self.zones
-                               and self.dash is None and best_dg <= (220.0 if best_vis else 110.0) and here0 < 0.75)
-                base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * 1.8
+                want = max(pull, 4.2) * self._unit(aim_pt - P)
+                direct_walk = (boss is None and not self.zones and self.dash is None
+                               and best_dg <= (280.0 if best_vis else 160.0) and here0 < 1.25)
+                base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * 2.6
                 loot_tag = "+loot1st!"
             else:
                 if focal is not None and not go_far and not self.panic:
@@ -709,15 +741,70 @@ class Planner:
         else:
             self.chest_since = None
 
+        if len(E) > 0 or boss is not None or best is not None or self.chest_mode:
+            self.sweep_since = now
+        elif sc.minimap_dir is None and not go_far and cam is not None:
+            self.sweep_since = self.sweep_since or now
+            ctr_s = (self.combat_pos - cam) if self.combat_pos is not None else P.copy()
+            w_s, h_s = sc.size
+            x_lo, x_hi = 35.0, float(w_s) - 35.0
+            y_lo, y_hi = 240.0, float(h_s) - 55.0
+            if bounds is not None:
+                L_b, R_b, T_b, B_b = bounds
+                if L_b is not None:
+                    x_lo = max(x_lo, float(L_b) + 35.0)
+                if R_b is not None:
+                    x_hi = min(x_hi, float(R_b) - 35.0)
+                if T_b is not None:
+                    y_lo = max(y_lo, float(T_b) + 35.0)
+                if B_b is not None:
+                    y_hi = min(y_hi, float(B_b) - 35.0)
+                if x_lo > x_hi:
+                    x_lo = x_hi = 0.5 * (x_lo + x_hi)
+                if y_lo > y_hi:
+                    y_lo = y_hi = 0.5 * (y_lo + y_hi)
+                if L_b is not None and R_b is not None:
+                    ctr_s[0] = 0.5 * (L_b + R_b) if self.combat_pos is None else float(np.clip(ctr_s[0], x_lo, x_hi))
+                if T_b is not None and B_b is not None:
+                    ctr_s[1] = 0.5 * (T_b + B_b) if self.combat_pos is None else float(np.clip(ctr_s[1], y_lo, y_hi))
+            if now - self.sweep_since < 12.0:
+                wp = ctr_s.copy()
+                for _ in range(6):
+                    ang = self.sweep_idx * (np.pi / 3.0)
+                    wp = np.array([
+                        float(np.clip(ctr_s[0] + 120.0 * np.cos(ang), x_lo, x_hi)),
+                        float(np.clip(ctr_s[1] + 120.0 * np.sin(ang), y_lo, y_hi)),
+                    ])
+                    if np.linalg.norm(wp - P) < 32.0 or self._void_at(sc.void, wp[None, :])[0] > 0:
+                        self.sweep_idx = (self.sweep_idx + 1) % 6
+                    else:
+                        break
+                want = 1.8 * self._unit(wp - P)
+                mode += "+sweep"
+            elif np.linalg.norm(ctr_s - P) > 40.0:
+                want = 1.4 * self._unit(ctr_s - P)
+                mode += "+center"
+
         # ---------- big horde / boss / purple ring: plan on the cost grid ----------
         if self.chest_mode:
             direct_walk = False
+            self.loot_dist = None
         if (not direct_walk) and (len(sc.enemies) >= c.grid_min_pts or boss is not None or self.zones or self.dash is not None):
             v, info = self._grid_dir(sc, now, E, go_far)
             mode += "+grid"
             if self.panic:
                 mode += "!panic"
             return v, mode
+
+        if direct_walk and aim_pt is not None and not self.chest_mode:
+            u_aim = self._unit(aim_pt - P)
+            if np.linalg.norm(u_aim) > 0.5:
+                probe_pts = np.array([P + u_aim * 28.0, P + u_aim * 52.0])
+                v_hit = float(self._void_at(sc.void, probe_pts).max())
+                d_hit = float(self.danger_at(sc, probe_pts, E).max())
+                if v_hit == 0.0 and d_hit < (1.45 if loot_first else 0.90):
+                    self.prev = int(np.argmax(DIRS @ u_aim))
+                    return u_aim.copy(), mode
 
         # ---------- danger per direction ----------
         look = np.array(c.look)

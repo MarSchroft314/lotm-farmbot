@@ -257,7 +257,10 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
     if _STRIP["L"] >= 8:
         play[:, : _STRIP["L"] + 6] = 0
     loot_play = play.copy()
-    cv2.ellipse(loot_play, (int(player[0]), int(player[1])), (16, 32), 0, 0, 360, 0, -1)
+    cv2.ellipse(loot_play, (int(player[0]), int(player[1])), (12, 18), 0, 0, 360, 0, -1)
+    heart_play = loot_play.copy()
+    # Mask out player's maroon hat and coat so low-HP heart scans don't chase the character's head
+    cv2.ellipse(heart_play, (int(player[0]), int(player[1] - 16)), (26, 46), 0, 0, 360, 0, -1)
 
     # --- normal enemy health bars: bright orange ---
     hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -343,19 +346,24 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
                     if int(sub.sum()) >= 10:
                         cy_, cx_ = np.nonzero(sub)
                         gems.append(np.array([x + tx + float(cx_.mean()), y + ty + float(cy_.mean())]))
+    bar_pts = np.asarray(bar_enemies, float).reshape(-1, 2)
     # --- dropped items (gold coins: both round face-on and narrow spinning oval) ---
-    coin = ((hh >= 12) & (hh <= 26) & (ss > 95) & (ss < 235) & (vv > 58)).astype(np.uint8) * 255
+    coin = ((hh >= 16) & (hh <= 26) & (ss > 100) & (ss < 235) & (vv > 60) & (vv < 195)).astype(np.uint8) * 255
     coin &= loot_play
     coin = cv2.morphologyEx(coin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2)))
     items = []
-    for x, y, bw, bh, a, c in _components(coin, 10):
-        if 3 <= bw <= 14 and 5 <= bh <= 14 and 0.35 <= bw / bh <= 1.4 and a >= 0.52 * bw * bh:
+    for x, y, bw, bh, a, c in _components(coin, 14):
+        if 3 <= bw <= 13 and 5 <= bh <= 13 and 0.35 <= bw / bh <= 1.35 and a >= 0.62 * bw * bh:
+            if len(bar_pts) and float(np.linalg.norm(bar_pts - c, axis=1).min()) < 22.0:
+                continue
             items.append(c)
     # --- healing pickups (red hearts): round/compact red blocks, avoiding narrow health bars & bright darts ---
-    heart_m = (((hh <= 8) | (hh >= 170)) & (ss > 90) & (ss < 230) & (vv > 65) & (vv < 210)).astype(np.uint8) * 255 & loot_play
+    heart_m = (((hh <= 6) | (hh >= 170)) & (ss > 140) & (ss < 235) & (vv > 70) & (vv < 195)).astype(np.uint8) * 255 & heart_play
     hearts = []
-    for x, y, bw, bh, a, c in _components(heart_m, 22):
-        if 7 <= bw <= 16 and 7 <= bh <= 16 and 0.75 <= bw / bh <= 1.35 and a >= 0.50 * bw * bh:
+    for x, y, bw, bh, a, c in _components(heart_m, 36):
+        if 8 <= bw <= 15 and 7 <= bh <= 15 and 0.75 <= bw / bh <= 1.35 and a >= 0.56 * bw * bh:
+            if len(bar_pts) and float(np.linalg.norm(bar_pts - c, axis=1).min()) < 24.0:
+                continue
             hearts.append(c)
     # --- fireballs (Fire Spirit...): small bright orange blobs. Candidates only: a real fireball must MOVE fast (checked by BulletFilter),
     #     coins / torches / stationary background fire are rejected there. The character's own spell glow (large orange ring) is rejected as too large. ---
