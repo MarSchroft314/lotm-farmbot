@@ -8,10 +8,12 @@
   "move_interval": 0.3,
   "far_timeout": 5.0,
   "next_cooldown": 4.0,
+  "next_loot_grace": 2.5,
   "menu_timeout": 10.0,
   "dialog_cooldown": 1.6,
   "restart_tap": null,
   "style": "balanced",
+  "loot_priority": "balanced",
   "booster": "health",
   "skill_enabled": true,
   "skill_btn": [

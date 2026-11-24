@@ -87,6 +87,15 @@ class PlanCfg:
     bold_bonus_gem: float = 3.6     # bonus for a destination cell with XP in grid mode
     bonus_chest: float = 4.5
     w_prev: float = 0.55        # keep the old destination (avoid constantly changing mind)
+    # --- HP gating & smart loot gathering ---
+    loot_priority: str = "balanced"   # balanced | gold | xp | safe_only
+    hp_bold_min: float = 0.65
+    hp_loot_min: float = 0.40
+    hp_chest_cautious: float = 0.50
+    loot_cluster_r: float = 60.0
+    loot_cluster_bonus: float = 42.0
+    loot_giveup: float = 6.0
+    grid_max_loot: int = 5
 
 
 # Play style (chosen with "style" in config.json). Measured by simulation, see README.
@@ -134,6 +143,9 @@ class Planner:
         self.bold = False           # the bot sets this when wave < bold_below_wave
         self.enemy_scale = 1.0
         self._P = None
+        self.loot_giveup_pos = None
+        self.gem_since = None
+        self.gem_best_d = 1e9
 
     # ------------------------------------------------------------------ utilities
     @staticmethod
@@ -352,7 +364,12 @@ class Planner:
         c = self.cfg
         P = sc.player
         self._P = P
-        bold = self.bold
+        hp = getattr(sc, "hp_frac", None)
+        safe_only = (c.loot_priority == "safe_only")
+        low_hp_no_bold = (hp is not None and hp < c.hp_bold_min)
+        low_hp_no_loot = (hp is not None and hp < c.hp_loot_min)
+        low_hp_chest = (hp is not None and hp < c.hp_chest_cautious)
+        bold = self.bold and not low_hp_no_bold and not safe_only
         self.enemy_scale = c.bold_enemy_scale if bold else 1.0
         if now >= self.next_flip:
             self.flip(now)
@@ -381,6 +398,20 @@ class Planner:
             E = E[:: int(np.ceil(len(E) / 160))]
         has_horde = len(E) >= c.min_pts
 
+        # compute panic / urgent state first so loot selection respects active threats
+        here0 = float(self.danger_at(sc, P[None, :], E)[0])
+        self.panic = here0 > c.panic_dens
+        # urgent: a bullet with a flight direction heading toward us within range, or heavily surrounded
+        self.urgent = here0 > c.panic_dens * 1.3
+        dirs_ = getattr(sc, "bullet_dirs", None)
+        if dirs_ is not None and len(dirs_) == len(sc.bullets):
+            for b_, d_ in zip(sc.bullets, dirs_):
+                rel = P - b_
+                dist_ = float(np.linalg.norm(rel))
+                if dist_ < c.urgent_dist and np.linalg.norm(d_) > 0.5 and float(d_ @ (rel / max(dist_, 1e-6))) > 0.5:
+                    self.urgent = True
+                    break
+
         self.targets = []
         # ---------- desire (want) ----------
         focal, R, mode = None, c.R_horde, "seek"
@@ -406,48 +437,148 @@ class Planner:
             want += sc.minimap_dir            # enemies off-screen: head toward the red minimap dot
 
         # pick up XP / dropped items (including remembered off-screen items) when the path to them is safe
-        G = sc.gems_mem
+        self.loot_giveup_pos = None
+        G = getattr(sc, "gems_mem", None)
+        kinds = list(getattr(sc, "gems_kinds", []) or [])
         if G is None:
-            G = np.vstack([sc.gems, sc.items]) if len(getattr(sc, "items", [])) else sc.gems
+            gems_arr = np.asarray(sc.gems, float).reshape(-1, 2) if len(sc.gems) else np.zeros((0, 2))
+            items_arr = np.asarray(getattr(sc, "items", np.zeros((0, 2))), float).reshape(-1, 2)
+            G = np.vstack([gems_arr, items_arr]) if len(items_arr) else gems_arr
+            kinds = ["xp"] * len(gems_arr) + ["gold"] * len(items_arr)
+        else:
+            G = np.asarray(G, float).reshape(-1, 2)
+        if len(kinds) < len(G):
+            kinds.extend(["xp"] * (len(G) - len(kinds)))
+        elif len(kinds) > len(G):
+            kinds = kinds[:len(G)]
+
         cam = getattr(sc, "cam", None)
         self.gem_n = len(G)
-        if not go_far and len(G):
+        allow_loot = (not go_far) and (not low_hp_no_loot) and (not self.panic) and (not self.urgent) and (len(self.zones) == 0)
+        safe_cands = []
+        if allow_loot and len(G):
             gdanger = self.danger_at(sc, G, E)
-            best, bscore = None, 1e9
-            for g, gd in zip(G, gdanger):
+            obs = getattr(sc, "obstacles", None)
+            bounds = getattr(sc, "bounds", None)
+            if safe_only:
+                g_safe, g_danger, g_path = max(c.gem_safe, 110.0), 0.7, min(c.gem_path_max, 0.7)
+            elif bold:
+                g_safe, g_danger, g_path = c.bold_gem_safe, c.bold_gem_danger, c.bold_gem_path_max
+            else:
+                g_safe, g_danger, g_path = c.gem_safe, 1.0, c.gem_path_max
+
+            valid_cands = []
+            for g, kind, gd in zip(G, kinds, gdanger):
                 dg = float(np.linalg.norm(g - P))
-                if dg > c.gem_range or gd > (c.bold_gem_danger if bold else 1.0):
+                if dg > c.gem_range or gd > g_danger:
                     continue
-                if has_horde and np.min(np.linalg.norm(E - g, axis=1)) < (c.bold_gem_safe if bold else c.gem_safe):
+                if has_horde and float(np.min(np.linalg.norm(E - g, axis=1))) < g_safe:
                     continue
                 if self._void_at(sc.void, g[None, :])[0] > 0:
                     continue
+                if obs is not None and len(obs) and float(np.min(np.linalg.norm(obs - g, axis=1))) < c.obst_radius + 6.0:
+                    continue
+                if bounds is not None:
+                    L_b, R_b, T_b, B_b = bounds
+                    if (L_b is not None and g[0] < L_b + 10.0) or (R_b is not None and g[0] > R_b - 10.0) or \
+                       (T_b is not None and g[1] < T_b + 10.0) or (B_b is not None and g[1] > B_b - 10.0):
+                        continue
                 # the straight line to the item must not cross enemy crowds / bullet paths
                 n = int(min(dg, 360.0) // 45)
                 if n >= 1:
-                    path = P[None, :] + (g - P)[None, :] / dg * (np.arange(1, n + 1) * 45.0)[:, None]
-                    if float(self.danger_at(sc, path, E).max()) > (c.bold_gem_path_max if bold else c.gem_path_max):
+                    path = P[None, :] + (g - P)[None, :] / max(dg, 1e-6) * (np.arange(1, n + 1) * 45.0)[:, None]
+                    if float(self.danger_at(sc, path, E).max()) > g_path:
                         continue
-                score = dg
-                if cam is not None and self.gem_target is not None and \
-                        np.linalg.norm((g + cam) - self.gem_target) < 18.0:
-                    score -= c.gem_stick                      # keep the old target
-                if score < bscore:
-                    best, bscore = g, score
-            if best is not None:
-                clump_d = float(np.linalg.norm(focal - P)) if focal is not None else 1e9
-                pull = c.gem_pull_free if (boss is None and clump_d > R + 40) else c.gem_pull
-                if bold:
-                    pull = max(pull, c.bold_pull)
-                want += pull * self._unit(best - P)
-                self.targets.append((best.copy(), c.bold_bonus_gem if bold else c.bonus_gem))
-                mode += "+gem" + ("!BOLD" if bold else "")
-                if cam is not None:
-                    self.gem_target = best + cam
+                valid_cands.append((g, kind, dg, float(gd)))
+
+            if valid_cands:
+                kw_map = {
+                    "gold": {"gold": 1.6, "xp": 0.9},
+                    "xp": {"xp": 1.6, "gold": 0.9},
+                }.get(c.loot_priority, {"gold": 1.0, "xp": 1.0})
+                pts_valid = np.array([it[0] for it in valid_cands], float)
+                wts_valid = np.array([kw_map.get(it[1], 1.0) for it in valid_cands], float)
+                idx_arr = np.arange(len(valid_cands))
+                for idx, (g, kind, dg, gd) in enumerate(valid_cands):
+                    kw = kw_map.get(kind, 1.0)
+                    dists_other = np.linalg.norm(pts_valid - g, axis=1)
+                    cluster_val = float(wts_valid[(dists_other <= c.loot_cluster_r) & (idx_arr != idx)].sum())
+                    score = dg / kw - min(cluster_val, 5.0) * c.loot_cluster_bonus + 20.0 * gd
+                    if cam is not None and self.gem_target is not None and \
+                            np.linalg.norm((g + cam) - self.gem_target) < 18.0:
+                        score -= c.gem_stick                      # keep the old target
+                    safe_cands.append((score, g, kind, dg, gd))
+                safe_cands.sort(key=lambda t: t[0])
+
+        best, best_dg = None, 1e9
+        if safe_cands:
+            _, cand_g, _, cand_dg, _ = safe_cands[0]
+            if cam is not None and self.gem_target is not None and \
+                    np.linalg.norm((cand_g + cam) - self.gem_target) < 22.0:
+                if cand_dg < self.gem_best_d - 12.0:
+                    self.gem_best_d = cand_dg
+                    self.gem_since = now
+                elif self.gem_since is not None and now - self.gem_since > c.loot_giveup:
+                    self.loot_giveup_pos = cand_g.copy()
+                    safe_cands.pop(0)
+                    self.gem_target = None
+                    self.gem_since = None
+                    self.gem_best_d = 1e9
+            if safe_cands:
+                _, best, _, best_dg, _ = safe_cands[0]
+
+        if best is not None:
+            if focal is not None and not go_far and not self.panic:
+                r = focal - P
+                d = float(np.linalg.norm(r))
+                u = self._unit(r)
+                t_pos = np.array([-u[1], u[0]])
+                side = float((best - P) @ t_pos)
+                if abs(side) > 25.0:
+                    want_sign = 1 if side > 0 else -1
+                    probes = np.array([P + want_sign * t_pos * 60.0, P - want_sign * t_pos * 60.0])
+                    d_want, d_other = self.danger_at(sc, probes, E)
+                    v_want = float(self._void_at(sc.void, probes[:1])[0])
+                    if d_want <= d_other + 0.25 and d_want < 1.5 and v_want == 0:
+                        self.orbit = want_sign
+                        self.next_flip = max(self.next_flip, now + 2.5)
+                        k = max(-1.0, min(1.0, (d - R) / 60.0))
+                        want = (t_pos * self.orbit) + 1.4 * k * u
+            elif focal is None and best_dg < 260.0:
+                want = np.zeros(2)        # vacuum nearby safe loot before running toward off-screen minimap enemies
+
+            clump_d = float(np.linalg.norm(focal - P)) if focal is not None else 1e9
+            pull = c.gem_pull_free if (boss is None and clump_d > R + 40) else c.gem_pull
+            if bold:
+                pull = max(pull, c.bold_pull)
+            elif safe_only:
+                pull *= 0.75
+            want += pull * self._unit(best - P)
+
+            base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * (0.75 if safe_only else 1.0)
+            added_targets = []
+            for _, g_pt, _, _, _ in safe_cands:
+                if all(np.linalg.norm(g_pt - prev_t) >= 45.0 for prev_t in added_targets):
+                    wt = base_wt if len(added_targets) == 0 else 0.65 * base_wt
+                    self.targets.append((g_pt.copy(), wt))
+                    added_targets.append(g_pt)
+                    if len(added_targets) >= c.grid_max_loot:
+                        break
+            mode += "+gem" + ("!BOLD" if bold else "")
+            if cam is not None:
+                new_target = best + cam
+                if self.gem_target is None or np.linalg.norm(new_target - self.gem_target) >= 22.0:
+                    self.gem_since = now
+                    self.gem_best_d = best_dg
+                self.gem_target = new_target
             else:
                 self.gem_target = None
+                self.gem_since = None
+                self.gem_best_d = 1e9
         else:
             self.gem_target = None
+            self.gem_since = None
+            self.gem_best_d = 1e9
 
         # chest: HIGH priority. Use remembered chests (including off-screen); actively go for them, moderately
         # dangerous paths are still taken (give up only when too crowded / the boss is on top of us).
@@ -457,6 +588,7 @@ class Planner:
         if CH is None or not len(CH):
             CH = np.array([extra_target], float) if extra_target is not None else np.zeros((0, 2))
         if len(CH) and not go_far:
+            chest_path_max_eff = min(c.chest_path_max, c.gem_path_max * 1.3) if low_hp_chest else c.chest_path_max
             order = np.argsort(np.linalg.norm(CH - P, axis=1))
             for j in order:
                 ch = CH[j]
@@ -474,7 +606,7 @@ class Planner:
                     self.chest_giveup_pos = ch.copy()
                     self.chest_since = None
                     break
-                if pm <= c.chest_path_max:
+                if pm <= chest_path_max_eff:
                     want = 0.3 * want + c.chest_pull * self._unit(ch - P)
                     cdg = float(self.danger_at(sc, ch[None, :], E)[0])
                     self.targets.append((ch.copy(), c.bonus_chest + 0.6 * cdg))
@@ -488,18 +620,6 @@ class Planner:
             self.chest_since = None
 
         # ---------- big horde / boss / purple ring: plan on the cost grid ----------
-        here0 = float(self.danger_at(sc, P[None, :], E)[0])
-        self.panic = here0 > c.panic_dens
-        # urgent: a bullet with a flight direction heading toward us within range, or heavily surrounded
-        self.urgent = here0 > c.panic_dens * 1.3
-        dirs_ = getattr(sc, "bullet_dirs", None)
-        if dirs_ is not None and len(dirs_) == len(sc.bullets):
-            for b_, d_ in zip(sc.bullets, dirs_):
-                rel = P - b_
-                dist_ = float(np.linalg.norm(rel))
-                if dist_ < c.urgent_dist and np.linalg.norm(d_) > 0.5 and float(d_ @ (rel / max(dist_, 1e-6))) > 0.5:
-                    self.urgent = True
-                    break
         if len(sc.enemies) >= c.grid_min_pts or boss is not None or self.zones or self.dash is not None:
             v, info = self._grid_dir(sc, now, E, go_far)
             mode += "+grid"
@@ -515,11 +635,9 @@ class Planner:
         void_hit = self._void_at(sc.void, pts).reshape(N_DIR, len(look))
         dang = dang + c.w_void * void_hit * np.array([1.4, 1.0, 0.7])[None, :]
         danger = (dang * look_w[None, :]).sum(1)
-        if self.chest_mode:
+        if self.chest_mode and not low_hp_chest:
             danger = danger * c.chest_danger_scale
         edge_near = bool(void_hit.any())
-        here = float(self.danger_at(sc, P[None, :], E)[0])
-        self.panic = here > c.panic_dens
 
         # ---------- scoring ----------
         wn = float(np.linalg.norm(want))

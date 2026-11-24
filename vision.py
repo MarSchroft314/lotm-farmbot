@@ -14,11 +14,14 @@ _TPL = {}
 # The bot usually stays far from the map boundary, so the median of recent measurements = the fixed strip width.
 _STRIP = {"L": 0, "R": 0}
 _HIST = {"L": [], "R": []}
+_HP_MAX_W = 70.0
 
 
 def reset_strip():
+    global _HP_MAX_W
     _STRIP["L"] = _STRIP["R"] = 0
     _HIST["L"].clear(); _HIST["R"].clear()
+    _HP_MAX_W = 70.0
 
 
 def load_tpl(name):
@@ -96,6 +99,7 @@ class Scene:
     fire: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))   # fireball candidates: (x, y, area); the bot filters them by motion
     mm_dots: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # each red minimap dot = 1 enemy (ref screen coordinates, may be off-screen)
     chest_mem: np.ndarray | None = None   # remembered/confirmed chest (including off-screen), ref screen coordinates
+    gems_kinds: list = field(default_factory=list)   # kind ("xp" | "gold") aligned with gems_mem
 
 
 def _components(mask, min_area=3):
@@ -305,7 +309,7 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
         if 3 <= bw <= 16 and 3 <= bh <= 18 and 0.5 <= bw / bh <= 2.0 and a >= 0.4 * bw * bh:
             gems.append(c)
     # --- dropped items (orange coins): small round dots ---
-    coin = ((hh >= 12) & (hh <= 26) & (ss > 95) & (ss < 235) & (vv > 70)).astype(np.uint8) * 255
+    coin = ((hh >= 12) & (hh <= 26) & (ss > 95) & (ss < 235) & (vv > 58)).astype(np.uint8) * 255
     coin &= play
     coin = cv2.morphologyEx(coin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     items = []
@@ -343,10 +347,13 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
         if n > 3:
             minimap_dir = v / n
     # --- HP ---
+    global _HP_MAX_W
     hud_ok = hp_box is not None or mm_c is not None
     hp_frac = None
     if hp_box is not None:
-        hp_frac = min(1.0, hp_box[2] / 70.0)
+        if hp_box[2] <= 125:
+            _HP_MAX_W = max(_HP_MAX_W, float(hp_box[2]))
+        hp_frac = min(1.0, hp_box[2] / _HP_MAX_W)
 
     # --- map boundary: wide solid black area (V<=14). The darkest floor is still V~30 so there is no confusion. ---
     void = ((vv <= 14).astype(np.uint8) * 255) & play

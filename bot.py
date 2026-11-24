@@ -264,8 +264,9 @@ class Adb:
 
 def load_cfg(path):
     cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
-           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "menu_timeout": 10.0,
-           "dialog_cooldown": 1.6, "style": "balanced", "booster": "health",
+           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "next_loot_grace": 2.5,
+           "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
+           "booster": "health",
            # bottom-right skill: tap when the swarm is large enough, after wave `skill_min_wave`, and off cooldown
            "skill_enabled": True, "skill_btn": [0.131, 0.204],   # distance from right / bottom edge, as a fraction of screen WIDTH
            "skill_min_wave": 9, "start_wave": 1, "skill_min_enemies": 8, "skill_radius": 260,
@@ -369,11 +370,12 @@ def cmd_run(args):
         print("  (hint: set MuMu to 720x1280 for the lightest load)")
     time.sleep(3)
     pl = Planner(make_cfg(cfg.get("style", "balanced")))
-    print(f"Play style: {cfg.get('style', 'balanced')} (safe / balanced / greedy in config.json)")
+    pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
+    print(f"Play style: {cfg.get('style', 'balanced')} | Loot: {pl.cfg.loot_priority} (safe / balanced / greedy in config.json)")
     st = Stat()
     ax, ay = cfg["stick_anchor"][0] * W, cfg["stick_anchor"][1] * H
     rad = cfg["stick_radius"] * W
-    last_next, far_since = 0.0, None
+    last_next, far_since, next_seen_since = 0.0, None, None
     no_hud_since = None
     still = 0
     cam, mem, bad_cam = CamTracker(), PickupMemory(), 0
@@ -405,7 +407,11 @@ def cmd_run(args):
             ch = hook.reload_cfg(cfg)
             if "style" in ch:
                 pl = Planner(make_cfg(cfg.get("style", "balanced")))
+                pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
                 print("New play style:", cfg.get("style"))
+            if "loot_priority" in ch:
+                pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
+                print("New loot priority:", pl.cfg.loot_priority)
             if "booster" in ch:
                 prefer = (cfg.get("booster", "health"),)
                 print("New card pick:", prefer[0])
@@ -417,7 +423,7 @@ def cmd_run(args):
                 hook.live(img)
                 adb.release()
                 no_hud_since = None
-                cam.update(None); mem.items = []; cmem.reset(); mb.reset(); om.reset()
+                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
                 if not handle_screen(adb, scr, W, H, st, cfg, now):
                     time.sleep(0.5)
                 time.sleep(0.4)
@@ -429,7 +435,7 @@ def cmd_run(args):
                 hook.state, hook.mode = "menu", "no HUD"
                 no_hud_since = no_hud_since or now
                 adb.release()
-                cam.update(None); mem.items = []; cmem.reset(); mb.reset(); om.reset()
+                cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset()
                 if now - no_hud_since > cfg["menu_timeout"]:
                     if st.unknown_saved < 6:
                         fn = os.path.join(WORK, f"unknown_{int(now)}.png")
@@ -450,15 +456,16 @@ def cmd_run(args):
             if adb.down and not cam.ok:
                 bad_cam += 1
                 if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
-                    mem.items = []
+                    mem.reset()
                     cmem.reset(); mb.reset(); om.reset()
                     bad_cam = 0
             elif cam.ok:
                 bad_cam = 0
             vis = np.vstack([sc.gems, sc.items]) if len(sc.items) else sc.gems
-            mem.update(vis, cam.C, sc.player, sc.size, now)
+            kinds = ["xp"] * len(sc.gems) + ["gold"] * len(sc.items)
+            mem.update(vis, cam.C, sc.player, sc.size, now, kinds=kinds)
             sc.cam = cam.C.copy()
-            sc.gems_mem = mem.screen_positions(cam.C)
+            sc.gems_mem, sc.gems_kinds = mem.screen_items(cam.C)
             cmem.update([(sc.chest, sc.chest_src)] if sc.chest is not None else [], cam.C, sc.player, sc.size, now)
             sc.chest_mem = cmem.screen_positions(cam.C)
             if cam.ok or not adb.down:
@@ -467,22 +474,38 @@ def cmd_run(args):
             bf.filter(sc, cam.C, cam.ok, now)
             sc.obstacles = om.screen_positions(cam.C, now)
 
-            # --- Next Wave: move a bit away from enemies, then tap (chest drops near where we stand) ---
+            # --- Next Wave: short safe sweep for nearby loot if healthy, otherwise move away from enemies and tap ---
             go_far = False
             if sc.next_btn and now - last_next > cfg["next_cooldown"]:
-                far_since = far_since or now
-                P = sc.player
-                cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
-                far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
-                if far_enough or now - far_since > cfg["far_timeout"]:
-                    adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
-                    st.nexts += 1
-                    print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
-                    last_next, far_since = now, None
-                    continue
-                go_far = True
+                next_seen_since = next_seen_since or now
+                sweep_nearby = False
+                if (now - next_seen_since < cfg["next_loot_grace"]
+                        and (sc.hp_frac is None or sc.hp_frac >= pl.cfg.hp_bold_min)
+                        and sc.gems_mem is not None and len(sc.gems_mem)):
+                    dists_g = np.linalg.norm(sc.gems_mem - sc.player, axis=1)
+                    near_g = sc.gems_mem[dists_g < 170.0]
+                    if len(near_g):
+                        min_gd = float(pl.danger_at(sc, near_g, sc.enemies).min())
+                        min_ed = float(np.linalg.norm(sc.enemies - sc.player, axis=1).min()) if len(sc.enemies) else 1e9
+                        if min_gd < 0.6 and min_ed > 90.0:
+                            sweep_nearby = True
+                if sweep_nearby:
+                    far_since = None
+                else:
+                    far_since = far_since or now
+                    P = sc.player
+                    cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
+                    far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
+                    if far_enough or now - far_since > cfg["far_timeout"]:
+                        adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
+                        st.nexts += 1
+                        print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
+                        last_next, far_since, next_seen_since = now, None, None
+                        continue
+                    go_far = True
             else:
                 far_since = None
+                next_seen_since = None
 
             # --- stuck: pushing the joystick for ~1s but the background barely moves (rock, crystal, corner, blocked by enemies) ---
             if adb.down and cam.ok and last_v is not None:
@@ -520,6 +543,8 @@ def cmd_run(args):
             hook.state = "game"
             pl.bold = cfg["bold_below_wave"] > 0 and (cfg["start_wave"] + st.nexts) < cfg["bold_below_wave"]
             v, mode = pl.plan(sc, now, go_far=go_far)
+            if pl.loot_giveup_pos is not None:
+                mem.blacklist_near(pl.loot_giveup_pos, cam.C, now)
             if pl.chest_giveup_pos is not None:
                 cmem.blacklist_near(pl.chest_giveup_pos, cam.C, now)
                 print(f"[{time.strftime('%H:%M:%S')}] giving up chest (chased over {pl.cfg.chest_giveup:.0f}s without reaching it)")

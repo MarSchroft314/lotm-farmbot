@@ -25,13 +25,14 @@ STORE = os.path.join(HERE, "instances.json")
 INST_DIR = os.path.join(HERE, "instances")
 
 STYLES = ["balanced", "safe", "greedy"]
+LOOT_MODES = ["balanced", "gold", "xp", "safe_only"]
 BOOSTERS = ["health", "damage", "crit", "critdmg"]
 DEFAULT_SETTINGS = {"adb_dir": "C:\\adb\\platform-tools" if os.name == "nt" else "", "tick": 0.3, "move_interval": 0.35,
                     "ram_warn_gb": 2.0, "stagger": 5, "hang_timeout": 45}
 DEFAULT_ACCOUNTS = [
-    {"name": "acc1", "serial": "127.0.0.1:16384", "style": "balanced", "booster": "health",
+    {"name": "acc1", "serial": "127.0.0.1:16384", "style": "balanced", "loot_priority": "balanced", "booster": "health",
      "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1},
-    {"name": "acc2", "serial": "127.0.0.1:16416", "style": "balanced", "booster": "health",
+    {"name": "acc2", "serial": "127.0.0.1:16416", "style": "balanced", "loot_priority": "balanced", "booster": "health",
      "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1},
 ]
 
@@ -177,7 +178,8 @@ class Acct:
         except (OSError, ValueError):
             cfg = {}
         sp = self.spec
-        cfg.update({"style": sp["style"], "booster": sp["booster"], "skill_enabled": bool(sp["skill_enabled"]),
+        cfg.update({"style": sp["style"], "loot_priority": sp.get("loot_priority", "balanced"),
+                    "booster": sp["booster"], "skill_enabled": bool(sp["skill_enabled"]),
                     "skill_min_wave": int(sp["skill_min_wave"]), "start_wave": int(sp["start_wave"]),
                     "tick": float(s["tick"]), "move_interval": float(s["move_interval"])})
         tmp = self.cfg_path + ".tmp"
@@ -632,8 +634,8 @@ class App(tk.Tk):
                 return messagebox.showwarning("Duplicate serial", f"{s} is already used by another account.", parent=win)
             if any(a.name == n for a in self.accts) or not n.replace("_", "").replace("-", "").isalnum():
                 return messagebox.showwarning("Invalid name", "The name is already used or contains unsupported characters (use letters, digits, - and _).", parent=win)
-            spec = {"name": n, "serial": s, "style": "balanced", "booster": "health", "skill_enabled": True,
-                    "skill_min_wave": 9, "start_wave": 1}
+            spec = {"name": n, "serial": s, "style": "balanced", "loot_priority": "balanced", "booster": "health",
+                    "skill_enabled": True, "skill_min_wave": 9, "start_wave": 1}
             self.accts.append(Acct(spec, self))
             self.persist()
             self.rebuild_cards()
@@ -789,16 +791,22 @@ class Card(tk.Frame):
         opts.pack(fill="x", padx=14, pady=(8, 2))
         tk.Label(opts, text="Play style", bg=CARD, fg=MUTED, font=(UI_FONT, 9)).grid(row=0, column=0, sticky="w")
         tk.Label(opts, text="Booster", bg=CARD, fg=MUTED, font=(UI_FONT, 9)).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        tk.Label(opts, text="Loot", bg=CARD, fg=MUTED, font=(UI_FONT, 9)).grid(row=0, column=2, sticky="w", padx=(10, 0))
         self.style_v = tk.StringVar(value=sp["style"])
         self.boost_v = tk.StringVar(value=sp["booster"])
+        self.loot_v = tk.StringVar(value=sp.get("loot_priority", "balanced"))
         cb1 = ttk.Combobox(opts, textvariable=self.style_v, values=STYLES, state="readonly", width=10)
         cb2 = ttk.Combobox(opts, textvariable=self.boost_v, values=BOOSTERS, state="readonly", width=9)
+        cb3 = ttk.Combobox(opts, textvariable=self.loot_v, values=LOOT_MODES, state="readonly", width=9)
         cb1.grid(row=1, column=0, sticky="we", pady=(2, 0))
         cb2.grid(row=1, column=1, sticky="we", padx=(10, 0), pady=(2, 0))
+        cb3.grid(row=1, column=2, sticky="we", padx=(10, 0), pady=(2, 0))
         opts.grid_columnconfigure(0, weight=1)
         opts.grid_columnconfigure(1, weight=1)
+        opts.grid_columnconfigure(2, weight=1)
         cb1.bind("<<ComboboxSelected>>", lambda e: self.changed())
         cb2.bind("<<ComboboxSelected>>", lambda e: self.changed())
+        cb3.bind("<<ComboboxSelected>>", lambda e: self.changed())
 
         row = tk.Frame(self, bg=CARD)
         row.pack(fill="x", padx=14, pady=(10, 12))
@@ -819,6 +827,7 @@ class Card(tk.Frame):
     def changed(self):
         sp = self.a.spec
         sp["style"], sp["booster"] = self.style_v.get(), self.boost_v.get()
+        sp["loot_priority"] = self.loot_v.get()
         sp["skill_enabled"] = bool(self.skill_v.get())
         for key, var, lo in (("skill_min_wave", self.skillw_v, 1),):
             try:

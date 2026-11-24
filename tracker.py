@@ -35,38 +35,56 @@ class CamTracker:
 
 
 class PickupMemory:
-    """Remembers XP / coins. Each entry: [world_x, world_y, missed_frames, last_seen]."""
+    """Remembers XP / coins. Each entry: [world_x, world_y, missed_frames, last_seen, kind]."""
 
-    def __init__(self, max_age=45.0, merge=14.0):
+    def __init__(self, max_age=45.0, merge=14.0, miss_max=5, reach=22.0):
         self.items = []
+        self.black = []          # [(x, y, expiry)]
         self.max_age = max_age
         self.merge = merge
+        self.miss_max = miss_max
+        self.reach = reach
 
-    def update(self, vis, C, player, size, now, view_top=235.0, view_bottom_margin=150.0):
+    def reset(self):
+        self.items = []
+        self.black = []
+
+    def blacklist_near(self, screen_pos, C, now, secs=20.0):
+        wp = np.asarray(screen_pos, float) + C
+        self.black.append((float(wp[0]), float(wp[1]), now + secs))
+        self.items = [it for it in self.items if np.hypot(it[0] - wp[0], it[1] - wp[1]) >= 26.0]
+
+    def update(self, vis, C, player, size, now, view_top=235.0, view_bottom_margin=150.0, kinds=None):
         h = size[1]
         w = size[0]
+        self.black = [b for b in self.black if b[2] > now]
         used = set()
-        for p in vis:
+        for idx, p in enumerate(vis):
             wp = np.asarray(p, float) + C
+            if any(np.hypot(wp[0] - bx, wp[1] - by) < 26.0 for bx, by, _ in self.black):
+                continue
+            k = kinds[idx] if kinds is not None and idx < len(kinds) else "xp"
             best, bd = None, self.merge
             for i, it in enumerate(self.items):
                 d = float(np.hypot(it[0] - wp[0], it[1] - wp[1]))
                 if d < bd:
                     best, bd = i, d
             if best is None:
-                self.items.append([wp[0], wp[1], 0, now])
+                self.items.append([wp[0], wp[1], 0, now, k])
                 used.add(len(self.items) - 1)
             else:
-                self.items[best] = [wp[0], wp[1], 0, now]
+                old_k = self.items[best][4] if len(self.items[best]) > 4 else "xp"
+                merged_k = "gold" if (old_k == "gold" or k == "gold") else k
+                self.items[best] = [wp[0], wp[1], 0, now, merged_k]
                 used.add(best)
         keep = []
         for i, it in enumerate(self.items):
             sx, sy = it[0] - C[0], it[1] - C[1]
-            near_player = np.hypot(sx - player[0], sy - player[1]) < 14      # already picked up
+            near_player = np.hypot(sx - player[0], sy - player[1]) < self.reach   # already picked up
             in_view = 10 < sx < w - 10 and view_top < sy < h - view_bottom_margin
             if i not in used and in_view:
                 it[2] += 1                                                    # should have been visible but is not
-            if near_player or it[2] >= 3 or now - it[3] > self.max_age:
+            if near_player or it[2] >= self.miss_max or now - it[3] > self.max_age:
                 continue
             keep.append(it)
         self.items = keep
@@ -75,6 +93,10 @@ class PickupMemory:
         if not self.items:
             return np.zeros((0, 2))
         return np.array([[it[0] - C[0], it[1] - C[1]] for it in self.items])
+
+    def screen_items(self, C):
+        """Return (screen_positions (n,2), list_of_kinds) aligned by index."""
+        return self.screen_positions(C), [it[4] if len(it) > 4 else "xp" for it in self.items]
 
 
 class ChestMemory:
