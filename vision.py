@@ -501,7 +501,7 @@ def classify_screen(bgr, cfg: VisionCfg = VisionCfg(), prefer=("health",)) -> Sc
     ref = cv2.resize(bgr, (REF_W, int(round(H0 / s))), interpolation=cv2.INTER_AREA)
     rev = _pills(ref, (106, 131, 117), (166, 191, 177))           # gray-green (136,161,147)
     brown = _pills(ref, (15, 30, 38), (42, 52, 64))               # dark brown RGB(48,40,27); gray floor has B>R so it is not matched
-    gold = [g for g in _pills(ref, (80, 140, 170), (140, 200, 228)) if g[1] > 0.5 * ref.shape[0]]
+    gold = [g for g in _pills(ref, (80, 140, 170), (140, 200, 228), h_rng=(0.025, 0.135)) if g[1] > 0.5 * ref.shape[0]]
     revive = rev[0][:2] if rev else None
     giveup = None
     if brown:

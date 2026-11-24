@@ -102,7 +102,7 @@ class PlanCfg:
 PRESETS = {
     "safe": dict(gem_safe=110, gem_path_max=0.7, gem_pull=1.4, w_enemy=1.9),
     "balanced": dict(gem_safe=80, gem_path_max=1.1, gem_pull=2.1, w_enemy=2.4, gem_pull_free=3.0),
-    "greedy": dict(),            # pick up most aggressively, accept taking more hits
+    "greedy": dict(hp_bold_min=0.0, hp_loot_min=0.0, hp_chest_cautious=0.0),   # pick up most aggressively, accept taking more hits (matches original greedy)
 }
 
 
