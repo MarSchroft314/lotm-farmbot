@@ -103,6 +103,7 @@ class Scene:
     hearts: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # red heart healing pickups (ref)
     skill_charge: float | None = None # Gale Volley purple ring fill ratio (0..1)
     skill_ready: bool = False         # True when Gale Volley ring is charged >= 90%
+    gems_vis: np.ndarray | None = None  # bool mask aligned with gems_mem: True = seen this frame
 
 
 def _components(mask, min_area=3):
@@ -255,6 +256,8 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
         play[:, w - _STRIP["R"] - 6:] = 0
     if _STRIP["L"] >= 8:
         play[:, : _STRIP["L"] + 6] = 0
+    loot_play = play.copy()
+    cv2.ellipse(loot_play, (int(player[0]), int(player[1])), (16, 32), 0, 0, 360, 0, -1)
 
     # --- normal enemy health bars: bright orange ---
     hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -323,7 +326,7 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
         bullet_core.append(bool(cm.sum() >= 3))
     # --- experience: teal-blue diamonds + merged XP piles ---
     teal = ((hh >= 66) & (hh <= 96) & (ss > 110) & (vv > 55)).astype(np.uint8) * 255
-    teal &= play
+    teal &= loot_play
     gems = []
     nlab_g, lab_g, gst, gct = cv2.connectedComponentsWithStats(teal, connectivity=8)
     for i in range(1, nlab_g):
@@ -342,14 +345,14 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
                         gems.append(np.array([x + tx + float(cx_.mean()), y + ty + float(cy_.mean())]))
     # --- dropped items (gold coins: both round face-on and narrow spinning oval) ---
     coin = ((hh >= 12) & (hh <= 26) & (ss > 95) & (ss < 235) & (vv > 58)).astype(np.uint8) * 255
-    coin &= play
+    coin &= loot_play
     coin = cv2.morphologyEx(coin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2)))
     items = []
     for x, y, bw, bh, a, c in _components(coin, 10):
         if 3 <= bw <= 14 and 5 <= bh <= 14 and 0.35 <= bw / bh <= 1.4 and a >= 0.52 * bw * bh:
             items.append(c)
     # --- healing pickups (red hearts): round/compact red blocks, avoiding narrow health bars & bright darts ---
-    heart_m = (((hh <= 8) | (hh >= 170)) & (ss > 90) & (ss < 230) & (vv > 65) & (vv < 210)).astype(np.uint8) * 255 & play
+    heart_m = (((hh <= 8) | (hh >= 170)) & (ss > 90) & (ss < 230) & (vv > 65) & (vv < 210)).astype(np.uint8) * 255 & loot_play
     hearts = []
     for x, y, bw, bh, a, c in _components(heart_m, 22):
         if 7 <= bw <= 16 and 7 <= bh <= 16 and 0.75 <= bw / bh <= 1.35 and a >= 0.50 * bw * bh:

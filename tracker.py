@@ -40,7 +40,7 @@ _KIND_PRIO = {"xp": 0, "gold": 1, "heart": 2}
 class PickupMemory:
     """Remembers XP / coins / hearts. Each entry: [world_x, world_y, missed_frames, last_seen, kind]."""
 
-    def __init__(self, max_age=45.0, merge=14.0, miss_max=5, reach=10.0):
+    def __init__(self, max_age=15.0, merge=14.0, miss_max=2, reach=10.0):
         self.items = []
         self.black = []          # [(x, y, expiry)]
         self.max_age = max_age
@@ -59,7 +59,7 @@ class PickupMemory:
         self.black.append((float(wp[0]), float(wp[1]), now + secs))
         self.items = [it for it in self.items if np.hypot(it[0] - wp[0], it[1] - wp[1]) >= 26.0]
 
-    def update(self, vis, C, player, size, now, view_top=235.0, view_bottom_margin=150.0, kinds=None):
+    def update(self, vis, C, player, size, now, view_top=235.0, view_bottom_margin=40.0, kinds=None):
         h = size[1]
         w = size[0]
         self.black = [b for b in self.black if b[2] > now]
@@ -105,6 +105,10 @@ class PickupMemory:
     def screen_items(self, C):
         """Return (screen_positions (n,2), list_of_kinds) aligned by index."""
         return self.screen_positions(C), [it[4] if len(it) > 4 else "xp" for it in self.items]
+
+    def seen_mask(self, now):
+        """Boolean mask aligned with screen_items(): True when the item was seen in the current frame."""
+        return np.array([abs(it[3] - now) < 1e-6 for it in self.items], dtype=bool)
 
 
 class ChestMemory:

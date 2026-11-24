@@ -267,7 +267,7 @@ class RoundObserver:
             (len(sc.bullets) > 0, "ranged"),
             (n_fire > 0, "fireball"),
             (sc.boss is not None, "boss"),
-            (len(getattr(sc, "zones", [])) > 0 or len(getattr(pl, "zones", [])) > 0, "purple_ring"),
+            (len(getattr(pl, "zones", [])) > 0, "purple_ring"),
         ):
             if flag and (int(wave), tag) not in self.discovered:
                 self.discovered.add((int(wave), tag))

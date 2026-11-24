@@ -403,10 +403,14 @@ class Planner:
         self._boss = self.boss_pos if now - self.boss_seen_at < 1.5 else None
         boss = self._boss
 
-        # purple ring: remember for a few seconds
-        for z in sc.zones:
-            self.zones.append((z[0], z[1], z[2], z[3], now))
-        self.zones = [z for z in self.zones if now - z[4] < c.zone_keep][-12:]
+        # purple ring: only treat as boss AoE warning if a boss was seen recently (ignore player's own purple swirl)
+        boss_recent = (now - self.boss_seen_at) < 5.0
+        if boss_recent:
+            for z in sc.zones:
+                self.zones.append((z[0], z[1], z[2], z[3], now))
+            self.zones = [z for z in self.zones if now - z[4] < c.zone_keep][-12:]
+        else:
+            self.zones = []
         # boss dashing: velocity inferred from 2 consecutive frames
         if self._boss is not None and self.prev_boss is not None and sc.boss is not None:
             mv = self._boss - self.prev_boss[0]
@@ -463,6 +467,7 @@ class Planner:
         self.loot_giveup_pos = None
         G = getattr(sc, "gems_mem", None)
         kinds = list(getattr(sc, "gems_kinds", []) or [])
+        vis_mask = getattr(sc, "gems_vis", None)
         if G is None:
             gems_arr = np.asarray(sc.gems, float).reshape(-1, 2) if len(sc.gems) else np.zeros((0, 2))
             items_arr = np.asarray(getattr(sc, "items", np.zeros((0, 2))), float).reshape(-1, 2)
@@ -470,8 +475,13 @@ class Planner:
             parts = [arr_ for arr_ in (gems_arr, items_arr, hearts_arr) if len(arr_)]
             G = np.vstack(parts) if parts else np.zeros((0, 2))
             kinds = ["xp"] * len(gems_arr) + ["gold"] * len(items_arr) + ["heart"] * len(hearts_arr)
+            vis_flags = [True] * len(G)
         else:
             G = np.asarray(G, float).reshape(-1, 2)
+            if vis_mask is not None and len(vis_mask) == len(G):
+                vis_flags = [bool(v) for v in vis_mask]
+            else:
+                vis_flags = [True] * len(G)
         if len(kinds) < len(G):
             kinds.extend(["xp"] * (len(G) - len(kinds)))
         elif len(kinds) > len(G):
@@ -495,7 +505,7 @@ class Planner:
                 g_safe, g_danger, g_path = c.gem_safe, 1.0, c.gem_path_max
 
             valid_cands = []
-            for g, kind, gd in zip(G, kinds, gdanger):
+            for g, kind, gd, vis in zip(G, kinds, gdanger, vis_flags):
                 if kind == "heart":
                     if not allow_heart:
                         continue
@@ -521,7 +531,7 @@ class Planner:
                     path = P[None, :] + (g - P)[None, :] / max(dg, 1e-6) * (np.arange(1, n + 1) * 45.0)[:, None]
                     if float(self.danger_at(sc, path, E).max()) > g_path:
                         continue
-                valid_cands.append((g, kind, dg, float(gd)))
+                valid_cands.append((g, kind, dg, float(gd), vis))
 
             if valid_cands:
                 heart_w = 2.5 if (hp is not None and hp < 0.85) else 0.5
@@ -531,21 +541,25 @@ class Planner:
                 }.get(c.loot_priority, {"gold": 1.0, "xp": 1.0, "heart": heart_w})
                 pts_valid = np.array([it[0] for it in valid_cands], float)
                 wts_valid = np.array([kw_map.get(it[1], 1.0) for it in valid_cands], float)
+                vis_bool = np.array([bool(it[4]) for it in valid_cands], bool)
+                vis_wts = np.where(vis_bool, 1.0, 0.3)
                 idx_arr = np.arange(len(valid_cands))
-                for idx, (g, kind, dg, gd) in enumerate(valid_cands):
+                for idx, (g, kind, dg, gd, vis) in enumerate(valid_cands):
                     kw = kw_map.get(kind, 1.0)
                     dists_other = np.linalg.norm(pts_valid - g, axis=1)
-                    cluster_val = float(wts_valid[(dists_other <= c.loot_cluster_r) & (idx_arr != idx)].sum())
-                    score = dg / kw - min(cluster_val, 5.0) * c.loot_cluster_bonus + 20.0 * gd
+                    cluster_val = float((wts_valid * vis_wts)[(dists_other <= c.loot_cluster_r) & (idx_arr != idx)].sum())
+                    if not vis:
+                        cluster_val = min(cluster_val, 1.0)
+                    score = dg / kw - min(cluster_val, 5.0) * c.loot_cluster_bonus + 20.0 * gd + (0.0 if vis else 120.0)
                     if cam is not None and self.gem_target is not None and \
                             np.linalg.norm((g + cam) - self.gem_target) < 18.0:
                         score -= c.gem_stick                      # keep the old target
-                    safe_cands.append((score, g, kind, dg, gd))
+                    safe_cands.append((score, g, kind, dg, gd, vis))
                 safe_cands.sort(key=lambda t: t[0])
 
-        best, best_dg = None, 1e9
+        best, best_dg, best_vis = None, 1e9, True
         if safe_cands:
-            _, cand_g, _, cand_dg, _ = safe_cands[0]
+            _, cand_g, _, cand_dg, _, _ = safe_cands[0]
             if cam is not None and self.gem_target is not None and \
                     np.linalg.norm((cand_g + cam) - self.gem_target) < 22.0:
                 if cand_dg < self.gem_best_d - 12.0:
@@ -558,7 +572,7 @@ class Planner:
                     self.gem_since = None
                     self.gem_best_d = 1e9
             if safe_cands:
-                _, best, _, best_dg, _ = safe_cands[0]
+                _, best, _, best_dg, _, best_vis = safe_cands[0]
 
         walkthrough = False
         direct_walk = False
@@ -605,15 +619,21 @@ class Planner:
                     aim_pt = cand_aim
                 want = 0.25 * want + max(pull, 3.0) * self._unit(aim_pt - P)
                 direct_walk = (len(sc.enemies) < 80 and boss is None and not self.zones
-                               and self.dash is None and best_dg <= 75.0 and here0 < 0.6)
+                               and self.dash is None and best_dg <= (105.0 if best_vis else 75.0) and here0 < 0.6)
             else:
                 want += pull * self._unit(best - P)
 
             base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * (0.75 if safe_only else 1.0)
             added_targets = []
-            for _, g_pt, _, _, _ in safe_cands:
+            for _, g_pt, _, _, _, vis_pt in safe_cands:
                 if all(np.linalg.norm(g_pt - prev_t) >= 45.0 for prev_t in added_targets):
-                    wt = base_wt if len(added_targets) == 0 else 0.65 * base_wt
+                    if vis_pt:
+                        cvis = int((np.linalg.norm(pts_valid[vis_bool] - g_pt, axis=1) <= c.loot_cluster_r).sum()) if vis_bool.any() else 0
+                        wt = base_wt * (1.0 + 0.15 * min(cvis, 4))
+                    else:
+                        wt = 0.5 * base_wt
+                    if len(added_targets) > 0:
+                        wt *= 0.65
                     self.targets.append((g_pt.copy(), wt))
                     added_targets.append(g_pt)
                     if len(added_targets) >= c.grid_max_loot:

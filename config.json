@@ -8,7 +8,7 @@
   "move_interval": 0.3,
   "far_timeout": 5.0,
   "next_cooldown": 4.0,
-  "next_loot_grace": 2.5,
+  "next_loot_grace": 8.0,
   "menu_timeout": 10.0,
   "dialog_cooldown": 1.6,
   "restart_tap": null,

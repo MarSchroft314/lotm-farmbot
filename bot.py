@@ -265,7 +265,7 @@ class Adb:
 
 def load_cfg(path):
     cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
-           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "next_loot_grace": 2.5,
+           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "next_loot_grace": 8.0,
            "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
            "booster": "health",
            # bottom-right skill (Gale Volley): tap when visually charged, enemies near, from wave `skill_min_wave`
@@ -494,6 +494,7 @@ def cmd_run(args):
             prev_collected = mem.collected
             sc.cam = cam.C.copy()
             sc.gems_mem, sc.gems_kinds = mem.screen_items(cam.C)
+            sc.gems_vis = mem.seen_mask(now)
             cmem.update([(sc.chest, sc.chest_src)] if sc.chest is not None else [], cam.C, sc.player, sc.size, now)
             sc.chest_mem = cmem.screen_positions(cam.C)
             if cam.ok or not adb.down:
@@ -516,13 +517,13 @@ def cmd_run(args):
                 sweep_nearby = False
                 if (now - next_seen_since < cfg["next_loot_grace"]
                         and (sc.hp_frac is None or sc.hp_frac >= pl.cfg.hp_bold_min)
-                        and sc.gems_mem is not None and len(sc.gems_mem)):
-                    dists_g = np.linalg.norm(sc.gems_mem - sc.player, axis=1)
-                    near_g = sc.gems_mem[dists_g < 170.0]
-                    if len(near_g):
-                        min_gd = float(pl.danger_at(sc, near_g, sc.enemies).min())
+                        and len(vis)):
+                    dists_v = np.linalg.norm(vis - sc.player, axis=1)
+                    near_v = vis[dists_v < 260.0]
+                    if len(near_v):
+                        min_gd = float(pl.danger_at(sc, near_v, sc.enemies).min())
                         min_ed = float(np.linalg.norm(sc.enemies - sc.player, axis=1).min()) if len(sc.enemies) else 1e9
-                        if min_gd < 0.6 and min_ed > 90.0:
+                        if (len(sc.enemies) < 10 or min_ed > 110.0) and min_gd < 0.8:
                             sweep_nearby = True
                 if sweep_nearby:
                     far_since = None
