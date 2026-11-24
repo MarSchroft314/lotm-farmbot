@@ -25,7 +25,7 @@ STORE = os.path.join(HERE, "instances.json")
 INST_DIR = os.path.join(HERE, "instances")
 
 STYLES = ["balanced", "safe", "greedy"]
-LOOT_MODES = ["balanced", "gold", "xp", "safe_only"]
+LOOT_MODES = ["balanced", "loot_first", "gold", "xp", "safe_only"]
 BOOSTERS = ["health", "damage", "crit", "critdmg"]
 DEFAULT_SETTINGS = {"adb_dir": "C:\\adb\\platform-tools" if os.name == "nt" else "", "tick": 0.3, "move_interval": 0.35,
                     "ram_warn_gb": 2.0, "stagger": 5, "hang_timeout": 45}
@@ -797,7 +797,7 @@ class Card(tk.Frame):
         self.loot_v = tk.StringVar(value=sp.get("loot_priority", "balanced"))
         cb1 = ttk.Combobox(opts, textvariable=self.style_v, values=STYLES, state="readonly", width=10)
         cb2 = ttk.Combobox(opts, textvariable=self.boost_v, values=BOOSTERS, state="readonly", width=9)
-        cb3 = ttk.Combobox(opts, textvariable=self.loot_v, values=LOOT_MODES, state="readonly", width=9)
+        cb3 = ttk.Combobox(opts, textvariable=self.loot_v, values=LOOT_MODES, state="readonly", width=10)
         cb1.grid(row=1, column=0, sticky="we", pady=(2, 0))
         cb2.grid(row=1, column=1, sticky="we", padx=(10, 0), pady=(2, 0))
         cb3.grid(row=1, column=2, sticky="we", padx=(10, 0), pady=(2, 0))

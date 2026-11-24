@@ -515,15 +515,19 @@ def cmd_run(args):
             if sc.next_btn and now - last_next > cfg["next_cooldown"]:
                 next_seen_since = next_seen_since or now
                 sweep_nearby = False
-                if (now - next_seen_since < cfg["next_loot_grace"]
+                is_lf = (pl.cfg.loot_priority == "loot_first")
+                grace = max(cfg["next_loot_grace"], 12.0) if is_lf else cfg["next_loot_grace"]
+                sweep_r = 380.0 if is_lf else 260.0
+                max_gd = 0.9 if is_lf else 0.8
+                if (now - next_seen_since < grace
                         and (sc.hp_frac is None or sc.hp_frac >= pl.cfg.hp_bold_min)
                         and len(vis)):
                     dists_v = np.linalg.norm(vis - sc.player, axis=1)
-                    near_v = vis[dists_v < 260.0]
+                    near_v = vis[dists_v < sweep_r]
                     if len(near_v):
                         min_gd = float(pl.danger_at(sc, near_v, sc.enemies).min())
                         min_ed = float(np.linalg.norm(sc.enemies - sc.player, axis=1).min()) if len(sc.enemies) else 1e9
-                        if (len(sc.enemies) < 10 or min_ed > 110.0) and min_gd < 0.8:
+                        if (len(sc.enemies) < 10 or min_ed > 110.0) and min_gd < max_gd:
                             sweep_nearby = True
                 if sweep_nearby:
                     far_since = None

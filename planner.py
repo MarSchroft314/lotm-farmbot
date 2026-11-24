@@ -88,7 +88,7 @@ class PlanCfg:
     bonus_chest: float = 4.5
     w_prev: float = 0.55        # keep the old destination (avoid constantly changing mind)
     # --- HP gating & smart loot gathering ---
-    loot_priority: str = "balanced"   # balanced | gold | xp | safe_only
+    loot_priority: str = "balanced"   # balanced | loot_first | gold | xp | safe_only
     hp_bold_min: float = 0.65
     hp_loot_min: float = 0.40
     hp_chest_cautious: float = 0.50
@@ -347,10 +347,11 @@ class Planner:
         score = (-c.w_goal_near * near - wbig * big - c.w_wall * wallpen - c.w_corner * corner
                  - c.w_extra_path * np.maximum(cost - dd, 0.0) / 100.0 - c.w_dist * dd / 100.0)
         if ctr is not None:
+            w_ctr = c.w_center * 0.4 if (c.loot_priority == "loot_first" and len(self.targets) > 0) else c.w_center
             if ctr[0] is not None:
-                score = score - c.w_center * np.abs(cxg - ctr[0]) / ctr[2]
+                score = score - w_ctr * np.abs(cxg - ctr[0]) / ctr[2]
             if ctr[1] is not None:
-                score = score - c.w_center * np.abs(cyg - ctr[1]) / ctr[3]
+                score = score - w_ctr * np.abs(cyg - ctr[1]) / ctr[3]
         for pos, wt in self.targets:
             score = score + wt * np.exp(-((cxg - pos[0]) ** 2 + (cyg - pos[1]) ** 2) / (2 * 13.0 ** 2))
         cam = getattr(sc, "cam", None)
@@ -389,6 +390,7 @@ class Planner:
         self._P = P
         hp = getattr(sc, "hp_frac", None)
         safe_only = (c.loot_priority == "safe_only")
+        loot_first = (c.loot_priority == "loot_first")
         low_hp_no_bold = (hp is not None and hp < c.hp_bold_min)
         low_hp_no_loot = (hp is not None and hp < c.hp_loot_min)
         low_hp_chest = (hp is not None and hp < c.hp_chest_cautious)
@@ -536,6 +538,7 @@ class Planner:
             if valid_cands:
                 heart_w = 2.5 if (hp is not None and hp < 0.85) else 0.5
                 kw_map = {
+                    "loot_first": {"gold": 1.35, "xp": 1.35, "heart": heart_w},
                     "gold": {"gold": 1.6, "xp": 0.9, "heart": heart_w},
                     "xp": {"xp": 1.6, "gold": 0.9, "heart": heart_w},
                 }.get(c.loot_priority, {"gold": 1.0, "xp": 1.0, "heart": heart_w})
@@ -577,25 +580,6 @@ class Planner:
         walkthrough = False
         direct_walk = False
         if best is not None:
-            if focal is not None and not go_far and not self.panic:
-                r = focal - P
-                d = float(np.linalg.norm(r))
-                u = self._unit(r)
-                t_pos = np.array([-u[1], u[0]])
-                side = float((best - P) @ t_pos)
-                if abs(side) > 25.0:
-                    want_sign = 1 if side > 0 else -1
-                    probes = np.array([P + want_sign * t_pos * 60.0, P - want_sign * t_pos * 60.0])
-                    d_want, d_other = self.danger_at(sc, probes, E)
-                    v_want = float(self._void_at(sc.void, probes[:1])[0])
-                    if d_want <= d_other + 0.25 and d_want < 1.5 and v_want == 0:
-                        self.orbit = want_sign
-                        self.next_flip = max(self.next_flip, now + 2.5)
-                        k = max(-1.0, min(1.0, (d - R) / 60.0))
-                        want = (t_pos * self.orbit) + 1.4 * k * u
-            elif focal is None and best_dg < 260.0:
-                want = np.zeros(2)        # vacuum nearby safe loot before running toward off-screen minimap enemies
-
             clump_d = float(np.linalg.norm(focal - P)) if focal is not None else 1e9
             pull = c.gem_pull_free if (boss is None and clump_d > R + 40) else c.gem_pull
             if bold:
@@ -604,26 +588,58 @@ class Planner:
                 pull *= 0.75
 
             aim_pt = best
-            if best_dg <= c.loot_walkthrough_dist and here0 < 0.85 and not self.panic and not self.urgent:
-                walkthrough = True
-                cand_aim = best + self._unit(best - P) * c.loot_overshoot
-                oob = False
-                if self._void_at(sc.void, cand_aim[None, :])[0] > 0:
+            cand_aim = best + self._unit(best - P) * c.loot_overshoot
+            oob = False
+            if self._void_at(sc.void, cand_aim[None, :])[0] > 0:
+                oob = True
+            elif bounds is not None:
+                L_b, R_b, T_b, B_b = bounds
+                if (L_b is not None and cand_aim[0] < L_b + 10.0) or (R_b is not None and cand_aim[0] > R_b - 10.0) or \
+                   (T_b is not None and cand_aim[1] < T_b + 10.0) or (B_b is not None and cand_aim[1] > B_b - 10.0):
                     oob = True
-                elif bounds is not None:
-                    L_b, R_b, T_b, B_b = bounds
-                    if (L_b is not None and cand_aim[0] < L_b + 10.0) or (R_b is not None and cand_aim[0] > R_b - 10.0) or \
-                       (T_b is not None and cand_aim[1] < T_b + 10.0) or (B_b is not None and cand_aim[1] > B_b - 10.0):
-                        oob = True
+
+            if loot_first and not go_far and not self.panic and not self.urgent:
                 if not oob:
                     aim_pt = cand_aim
-                want = 0.25 * want + max(pull, 3.0) * self._unit(aim_pt - P)
-                direct_walk = (len(sc.enemies) < 80 and boss is None and not self.zones
-                               and self.dash is None and best_dg <= (105.0 if best_vis else 75.0) and here0 < 0.6)
+                walkthrough = True
+                want = max(pull, 3.8) * self._unit(aim_pt - P)
+                direct_walk = (len(sc.enemies) < 110 and boss is None and not self.zones
+                               and self.dash is None and best_dg <= (220.0 if best_vis else 110.0) and here0 < 0.75)
+                base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * 1.8
+                loot_tag = "+loot1st!"
             else:
-                want += pull * self._unit(best - P)
+                if focal is not None and not go_far and not self.panic:
+                    r = focal - P
+                    d = float(np.linalg.norm(r))
+                    u = self._unit(r)
+                    t_pos = np.array([-u[1], u[0]])
+                    side = float((best - P) @ t_pos)
+                    if abs(side) > 25.0:
+                        want_sign = 1 if side > 0 else -1
+                        probes = np.array([P + want_sign * t_pos * 60.0, P - want_sign * t_pos * 60.0])
+                        d_want, d_other = self.danger_at(sc, probes, E)
+                        v_want = float(self._void_at(sc.void, probes[:1])[0])
+                        if d_want <= d_other + 0.25 and d_want < 1.5 and v_want == 0:
+                            self.orbit = want_sign
+                            self.next_flip = max(self.next_flip, now + 2.5)
+                            k = max(-1.0, min(1.0, (d - R) / 60.0))
+                            want = (t_pos * self.orbit) + 1.4 * k * u
+                elif focal is None and best_dg < 260.0:
+                    want = np.zeros(2)        # vacuum nearby safe loot before running toward off-screen minimap enemies
 
-            base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * (0.75 if safe_only else 1.0)
+                if best_dg <= c.loot_walkthrough_dist and here0 < 0.85 and not self.panic and not self.urgent:
+                    walkthrough = True
+                    if not oob:
+                        aim_pt = cand_aim
+                    want = 0.25 * want + max(pull, 3.0) * self._unit(aim_pt - P)
+                    direct_walk = (len(sc.enemies) < 80 and boss is None and not self.zones
+                                   and self.dash is None and best_dg <= (105.0 if best_vis else 75.0) and here0 < 0.6)
+                else:
+                    want += pull * self._unit(best - P)
+
+                base_wt = (c.bold_bonus_gem if bold else c.bonus_gem) * (0.75 if safe_only else 1.0)
+                loot_tag = "+loot!" if direct_walk else ("+gem" + ("!BOLD" if bold else ""))
+
             added_targets = []
             for _, g_pt, _, _, _, vis_pt in safe_cands:
                 if all(np.linalg.norm(g_pt - prev_t) >= 45.0 for prev_t in added_targets):
@@ -638,7 +654,7 @@ class Planner:
                     added_targets.append(g_pt)
                     if len(added_targets) >= c.grid_max_loot:
                         break
-            mode += "+loot!" if direct_walk else ("+gem" + ("!BOLD" if bold else ""))
+            mode += loot_tag
             if cam is not None:
                 new_target = best + cam
                 if self.gem_target is None or np.linalg.norm(new_target - self.gem_target) >= 22.0:
