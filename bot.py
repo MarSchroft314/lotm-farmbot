@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Idle farming bot for LOTM (survivors-like) on an Android emulator (adb + OpenCV).
+
+  python bot.py calibrate            # take a screenshot + draw detections for checking
+  python bot.py run                  # run the bot (auto Next Wave, collect chests/XP, avoid map edge, die -> replay)
+  python bot.py snap                 # save one screenshot named by time (to send an unknown dialog to the dev)
+  python bot.py analyze image.png      # run detection on an existing image
+"""
+import argparse
+import json
+import collections, os, struct, subprocess, sys, time, json, threading
+
+# Windows: the bot runs without a console window -> each adb child process must be hidden, otherwise cmd windows flash constantly
+_NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
+import cv2
+import numpy as np
+from vision import analyze, draw_debug, classify_screen, reset_strip
+from planner import Planner, PlanCfg, make_cfg
+from tracker import CamTracker, PickupMemory, ChestMemory, MapBounds, BulletFilter, ObstacleMemory
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = HERE                     # folder for debug / unknown / snap images (one folder per window when running multiple accounts)
+cv2.setNumThreads(2)            # do not let OpenCV take all CPU cores
+
+
+def setup_instance(args):
+    """Multi-window mode: own OpenCV thread count, own output folder, [name] tag before each log line."""
+    global WORK
+    if args.threads:
+        cv2.setNumThreads(args.threads)
+    if args.workdir:
+        WORK = os.path.abspath(args.workdir)
+        os.makedirs(WORK, exist_ok=True)
+    if args.name:
+        import builtins
+        _p = builtins.print
+        tag = f"[{args.name}]"
+
+        def _print(*a, **k):
+            _p(tag, *a, **k)
+        builtins.print = _print
+
+
+class Hook:
+    """Hook for the GUI app (app.py): everything goes through files in the work folder, zero cost when the app is not running.
+       status.json (heartbeat + stats) | STOP (request graceful stop) | LIVE (request screenshot) -> live.png | reload config when it changes."""
+
+    def __init__(self, work, cfg_path):
+        self.work, self.cfg_path = work, cfg_path
+        self.stop_f = os.path.join(work, "STOP")
+        self.live_f = os.path.join(work, "LIVE")
+        self.status_f = os.path.join(work, "status.json")
+        self.live_png = os.path.join(work, "live.png")
+        self.frames, self.t_fps, self.fps = 0, time.time(), 0.0
+        self.t_status = self.t_live = self.t_cfg = 0.0
+        self.mode, self.state = "", "start"
+        self.t0 = time.time()
+        try:
+            os.remove(self.stop_f)
+        except OSError:
+            pass
+        try:
+            self.cfg_mtime = os.path.getmtime(cfg_path)
+        except OSError:
+            self.cfg_mtime = 0.0
+
+    def _atomic(self, path, data, binary=False):
+        tmp = path + ".tmp"
+        with open(tmp, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"})) as f:
+            f.write(data)
+        os.replace(tmp, path)
+
+    def stop_requested(self):
+        return os.path.exists(self.stop_f)
+
+    def frame(self, st, cfg, now):
+        """Called for every captured frame: measure FPS, write heartbeat about every 1s."""
+        self.frames += 1
+        if now - self.t_fps >= 4.0:
+            self.fps = self.frames / (now - self.t_fps)
+            self.frames, self.t_fps = 0, now
+        if now - self.t_status >= 1.0:
+            self.t_status = now
+            try:
+                self._atomic(self.status_f, json.dumps({
+                    "pid": os.getpid(), "ts": now, "t0": self.t0, "runs": st.runs, "nexts": st.nexts,
+                    "skills": st.skills, "wave": int(cfg.get("start_wave", 1)) + st.nexts,
+                    "fps": round(self.fps, 1), "mode": self.mode, "state": self.state}))
+            except OSError:
+                pass
+
+    def reload_cfg(self, cfg):
+        """Window config.json changed (edited by the app) -> reload without restart. Returns the set of changed keys."""
+        now = time.time()
+        if now - self.t_cfg < 2.0:
+            return set()
+        self.t_cfg = now
+        try:
+            m = os.path.getmtime(self.cfg_path)
+        except OSError:
+            return set()
+        if m == self.cfg_mtime:
+            return set()
+        self.cfg_mtime = m
+        try:
+            new = load_cfg(self.cfg_path)
+        except Exception:
+            return set()
+        changed = {k for k in new if new[k] != cfg.get(k)}
+        cfg.update(new)
+        if changed:
+            print("Config reloaded:", ", ".join(sorted(changed)))
+        return changed
+
+    def live(self, img, sc=None):
+        """App wants to see the screen (LIVE file exists): write live.png (with detection overlay if available), at most 1 image/second."""
+        now = time.time()
+        if now - self.t_live < 1.0 or not os.path.exists(self.live_f):
+            return
+        self.t_live = now
+        try:
+            out = draw_debug(img, sc) if sc is not None else img
+            h, w = out.shape[:2]
+            if w > 360:
+                out = cv2.resize(out, (360, int(h * 360 / w)), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".png", out)
+            if ok:
+                self._atomic(self.live_png, buf.tobytes(), binary=True)
+        except Exception:
+            pass
+
+
+def tune_windows():
+    """Windows: disable QuickEdit (clicking in cmd makes the program hang) + lower the process priority."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-10)
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, (mode.value | 0x80) & ~0x40)
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x00004000)     # BELOW_NORMAL
+    except Exception:
+        pass
+
+
+class Adb:
+    """adb with one persistent shell. Each command is sent with 'echo @' to count finished commands -> the
+    command queue never balloons (the main cause of MuMu and cmd hangs in the old version)."""
+
+    def __init__(self, serial=None, touch="motionevent", move_interval=0.30):
+        self.base = [os.environ.get("FARMBOT_ADB") or "adb"] + (["-s", serial] if serial else [])
+        self.touch_mode = touch
+        self.move_interval = move_interval
+        self.sh = subprocess.Popen(self.base + ["shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                                   start_new_session=(os.name != "nt"), **_NOWIN)     # Ctrl+C does not kill the shell, so UP can still be sent
+        self.sent = 0
+        self.acked = 0
+        self.pend_since = 0.0
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.down = False
+        self.last = None             # joystick point currently held
+        self.last_send = 0.0
+        self.swipe_end = 0.0
+
+    def _reader(self):
+        try:
+            for line in self.sh.stdout:
+                if line.strip() == "@":
+                    self.acked += 1
+        except Exception:
+            pass
+
+    @property
+    def pending(self):
+        p = self.sent - self.acked
+        if p > 0:
+            if self.pend_since == 0.0:
+                self.pend_since = time.time()
+            elif time.time() - self.pend_since > 4.0:       # lost ack -> treat as done, avoid getting stuck
+                self.acked = self.sent
+                self.pend_since = 0.0
+                p = 0
+        else:
+            self.pend_since = 0.0
+        return p
+
+    def run(self, *a, **kw):
+        return subprocess.run(self.base + list(a), capture_output=True, **_NOWIN, **kw)
+
+    def size(self):
+        out = self.run("shell", "wm", "size").stdout.decode()
+        w, h = out.strip().split()[-1].split("x")
+        return int(w), int(h)
+
+    def screencap(self):
+        out = self.run("exec-out", "screencap").stdout
+        if len(out) > 12:
+            w, h, _ = struct.unpack("<III", out[:12])
+            if len(out) >= w * h * 4 + 12 and w < 10000 and h < 10000:
+                a = np.frombuffer(out[-w * h * 4:], np.uint8).reshape(h, w, 4)
+                return cv2.cvtColor(a, cv2.COLOR_RGBA2BGR)
+        r = self.run("exec-out", "screencap", "-p")                   # PNG fallback
+        if len(r.stdout) < 100:
+            err = (r.stderr or b"").decode(errors="ignore").strip() or "adb returned no data"
+            raise SystemExit(f"Could not capture the screen: {err}\n"
+                             "-> Check that MuMu is running, then: adb connect 127.0.0.1:16384 and adb devices")
+        return cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR)
+
+    def _w(self, cmd):
+        try:
+            self.sh.stdin.write(cmd + "; echo @\n")
+            self.sh.stdin.flush()
+            self.sent += 1
+            self.last_send = time.time()
+        except (BrokenPipeError, ValueError, OSError):
+            raise SystemExit("adb connection lost")
+
+    def drain(self, timeout=2.0):
+        t = time.time()
+        while self.pending > 0 and time.time() - t < timeout:
+            time.sleep(0.02)
+
+    def tap(self, x, y):
+        self.release()
+        self.drain()
+        self._w(f"input tap {int(x)} {int(y)}")
+        time.sleep(0.35)
+        self.drain()
+
+    def hold(self, ax, ay, tx, ty, dur=0.6, urgent=False):
+        """Hold the joystick: press at (ax,ay), drag to (tx,ty). Only sends a command when the direction changes, at most
+        1 command per move_interval and only when the previous command has finished."""
+        tgt = (int(tx), int(ty))
+        if self.touch_mode == "motionevent":
+            if self.pending >= 1:
+                return
+            if not self.down:
+                self._w(f"input motionevent DOWN {int(ax)} {int(ay)}")
+                self.down = True
+                self.last = (int(ax), int(ay))
+                return
+            if tgt == self.last or time.time() - self.last_send < (0.08 if urgent else self.move_interval):
+                return
+            self._w(f"input motionevent MOVE {tgt[0]} {tgt[1]}")
+            self.last = tgt
+        else:   # swipe: old Android, the joystick is lifted between commands
+            now = time.time()
+            if self.pending == 0 and now >= self.swipe_end - 0.05:
+                ms = int(dur * 1000)
+                self._w(f"input swipe {int(ax)} {int(ay)} {tgt[0]} {tgt[1]} {ms}")
+                self.swipe_end = now + dur
+
+    def release(self):
+        if self.touch_mode == "motionevent" and self.down:
+            self.drain(1.0)
+            self._w("input motionevent UP 0 0")
+            self.down = False
+            self.last = None
+
+
+def load_cfg(path):
+    cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
+           "restart_tap": None, "far_timeout": 5.0, "next_cooldown": 4.0, "menu_timeout": 10.0,
+           "dialog_cooldown": 1.6, "style": "balanced", "booster": "health",
+           # bottom-right skill: tap when the swarm is large enough, after wave `skill_min_wave`, and off cooldown
+           "skill_enabled": True, "skill_btn": [0.131, 0.204],   # distance from right / bottom edge, as a fraction of screen WIDTH
+           "skill_min_wave": 9, "start_wave": 1, "skill_min_enemies": 8, "skill_radius": 260,
+           "skill_cooldown": 15.0,
+           # low waves (< bold_below_wave) have weak enemies -> dare to pick up XP/items close to the swarm; 0 = off
+           "bold_below_wave": 16}
+    if os.path.exists(path):
+        cfg.update(json.load(open(path)))
+    return cfg
+
+
+def cmd_analyze(args):
+    img = cv2.imread(args.image)
+    sc = analyze(img)
+    out = os.path.join(WORK, "debug_out.png")
+    cv2.imwrite(out, draw_debug(img, sc))
+    s = classify_screen(img)
+    print("enemy_pts", len(sc.enemies), "bullets", len(sc.bullets), "gems", len(sc.gems),
+          "boss", sc.boss, "next_btn", sc.next_btn, "chest", sc.chest, "hud_ok", sc.hud_ok)
+    print("dialogs: revive", s.revive, "giveup", s.giveup, "gold", s.gold, "leave", s.leave)
+    print("saved", out)
+
+
+def cmd_calibrate(args):
+    adb = Adb(args.serial)
+    img = adb.screencap()
+    cv2.imwrite(os.path.join(WORK, "screen.png"), img)
+    sc = analyze(img)
+    cv2.imwrite(os.path.join(WORK, "debug_out.png"), draw_debug(img, sc))
+    print("Resolution:", img.shape[1], "x", img.shape[0], "(720x1280 recommended)")
+    print("Saved screen.png (original) and debug_out.png (detections).")
+    print("Check: white circle = player, orange dot = enemy, purple = bullet, green = XP, red = boss, "
+          "faint purple area = map edge, yellow box = chest.")
+
+
+def cmd_snap(args):
+    adb = Adb(args.serial)
+    fn = os.path.join(WORK, time.strftime("snap_%H%M%S.png"))
+    cv2.imwrite(fn, adb.screencap())
+    print("saved", fn)
+
+
+class Stat:
+    def __init__(self):
+        self.t0 = time.time()
+        self.run_t0 = time.time()
+        self.runs = 0
+        self.nexts = 0           # number of Next Wave taps in the current run
+        self.last_giveup = -99.0
+        self.last_dialog = 0.0
+        self.unknown_saved = 0
+        self.last_skill = -999.0
+        self.skills = 0
+
+
+def handle_screen(adb, scr, W, H, st, cfg, now):
+    """Death / leave / menu dialogs. Returns True if handled (or waiting for cooldown)."""
+    if now - st.last_dialog < cfg["dialog_cooldown"]:
+        return True
+    k = scr.scale
+
+    def tap(p, what):
+        adb.tap(p[0] * k, p[1] * k)
+        st.last_dialog = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] tap {what}")
+
+    if scr.pick is not None:                        # screen to pick 1 of 4 cards after wave 10/20/...
+        tap(scr.pick, f"card {scr.pick_name.upper()} ({scr.n_cards} cards)")
+        return True
+    if scr.revive is not None:                      # "YOU FELL" dialog: do NOT tap watch-ad
+        if scr.giveup is not None:
+            tap(scr.giveup, "GIVE UP")
+            st.last_giveup = time.time()
+            st.runs += 1
+            print(f"    run #{st.runs} ended after {int(time.time() - st.run_t0)}s, Next Wave tapped {st.nexts} times")
+            st.nexts = 0
+            st.last_skill = -999.0
+        return True
+    if scr.leave is not None:
+        tap(scr.leave, "LEAVE")
+        return True
+    if scr.gold is not None:                        # BEGIN AT WAVE 1 / large gold button
+        tap(scr.gold, "gold button (BEGIN / continue)")
+        st.run_t0 = time.time()
+        st.nexts = 0
+        st.last_skill = -999.0
+        return True
+    if scr.giveup is not None and now - st.last_giveup < 40:    # dialog after GIVE UP (brown button)
+        tap(scr.giveup, "brown button after GIVE UP (LEAVE?)")
+        return True
+    return False
+
+
+def cmd_run(args):
+    tune_windows()
+    cfg = load_cfg(args.config or os.path.join(HERE, "config.json"))
+    adb = Adb(args.serial, args.touch, cfg["move_interval"])
+    W, H = adb.size()
+    print(f"Device {W}x{H}, touch={args.touch}. Starting in 3 seconds (Ctrl+C to stop, do NOT click in this window)...")
+    if W != 720:
+        print("  (hint: set MuMu to 720x1280 for the lightest load)")
+    time.sleep(3)
+    pl = Planner(make_cfg(cfg.get("style", "balanced")))
+    print(f"Play style: {cfg.get('style', 'balanced')} (safe / balanced / greedy in config.json)")
+    st = Stat()
+    ax, ay = cfg["stick_anchor"][0] * W, cfg["stick_anchor"][1] * H
+    rad = cfg["stick_radius"] * W
+    last_next, far_since = 0.0, None
+    no_hud_since = None
+    still = 0
+    cam, mem, bad_cam = CamTracker(), PickupMemory(), 0
+    cmem = ChestMemory()
+    mb = MapBounds()
+    bf = BulletFilter()
+    om = ObstacleMemory()
+    last_v = None
+    mh = collections.deque()
+    last_stuck = 0.0
+    esc_v, esc_until = None, 0.0
+    prefer = (cfg.get("booster", "health"),)      # health | damage | crit | critdmg
+    print(f"Card pick after wave 10/20/30: {prefer[0]}")
+    nohud_sleep = 1.0
+    last_log = 0.0
+    reset_strip()
+    hook = Hook(WORK, args.config or os.path.join(HERE, "config.json"))
+    try:
+        while True:
+            if hook.stop_requested():
+                print("Stop requested by app.")
+                break
+            t0 = time.time()
+            img = adb.screencap()
+            if img is None:
+                continue
+            now = time.time()
+            hook.frame(st, cfg, now)
+            ch = hook.reload_cfg(cfg)
+            if "style" in ch:
+                pl = Planner(make_cfg(cfg.get("style", "balanced")))
+                print("New play style:", cfg.get("style"))
+            if "booster" in ch:
+                prefer = (cfg.get("booster", "health"),)
+                print("New card pick:", prefer[0])
+
+            # --- death / leave / menu dialogs (check first, since the HUD is still faintly visible behind) ---
+            scr = classify_screen(img, prefer=prefer)
+            if scr.any:
+                hook.state, hook.mode = "menu", "dialog/menu"
+                hook.live(img)
+                adb.release()
+                no_hud_since = None
+                cam.update(None); mem.items = []; cmem.reset(); mb.reset(); om.reset()
+                if not handle_screen(adb, scr, W, H, st, cfg, now):
+                    time.sleep(0.5)
+                time.sleep(0.4)
+                continue
+
+            sc = analyze(img)
+            hook.live(img, sc)
+            if not sc.hud_ok:
+                hook.state, hook.mode = "menu", "no HUD"
+                no_hud_since = no_hud_since or now
+                adb.release()
+                cam.update(None); mem.items = []; cmem.reset(); mb.reset(); om.reset()
+                if now - no_hud_since > cfg["menu_timeout"]:
+                    if st.unknown_saved < 6:
+                        fn = os.path.join(WORK, f"unknown_{int(now)}.png")
+                        cv2.imwrite(fn, img)
+                        st.unknown_saved += 1
+                        print("No game HUD and no dialog recognized. Saved", fn, "(send this image to the dev)")
+                    if cfg["restart_tap"]:
+                        adb.tap(cfg["restart_tap"][0] * W, cfg["restart_tap"][1] * H)
+                    no_hud_since = now
+                time.sleep(nohud_sleep)
+                nohud_sleep = min(3.0, nohud_sleep + 0.5)   # unknown screen: capture less and less often to go easy on the machine
+                continue
+            no_hud_since = None
+            nohud_sleep = 1.0
+
+            # --- camera + remember dropped XP/items (even those that drifted off screen) ---
+            cam.update(sc.track_gray)
+            if adb.down and not cam.ok:
+                bad_cam += 1
+                if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
+                    mem.items = []
+                    cmem.reset(); mb.reset(); om.reset()
+                    bad_cam = 0
+            elif cam.ok:
+                bad_cam = 0
+            vis = np.vstack([sc.gems, sc.items]) if len(sc.items) else sc.gems
+            mem.update(vis, cam.C, sc.player, sc.size, now)
+            sc.cam = cam.C.copy()
+            sc.gems_mem = mem.screen_positions(cam.C)
+            cmem.update([(sc.chest, sc.chest_src)] if sc.chest is not None else [], cam.C, sc.player, sc.size, now)
+            sc.chest_mem = cmem.screen_positions(cam.C)
+            if cam.ok or not adb.down:
+                mb.update(sc.void, cam.C, sc.size, now)
+            sc.bounds = mb.screen(cam.C)
+            bf.filter(sc, cam.C, cam.ok, now)
+            sc.obstacles = om.screen_positions(cam.C, now)
+
+            # --- Next Wave: move a bit away from enemies, then tap (chest drops near where we stand) ---
+            go_far = False
+            if sc.next_btn and now - last_next > cfg["next_cooldown"]:
+                far_since = far_since or now
+                P = sc.player
+                cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
+                far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
+                if far_enough or now - far_since > cfg["far_timeout"]:
+                    adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
+                    st.nexts += 1
+                    print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
+                    last_next, far_since = now, None
+                    continue
+                go_far = True
+            else:
+                far_since = None
+
+            # --- stuck: pushing the joystick for ~1s but the background barely moves (rock, crystal, corner, blocked by enemies) ---
+            if adb.down and cam.ok and last_v is not None:
+                mh.append((now, float(np.hypot(*cam.shift))))
+            else:
+                mh.clear()
+            while mh and now - mh[0][0] > 1.2:
+                mh.popleft()
+            if (len(mh) >= 4 and mh[-1][0] - mh[0][0] >= 0.85 and sum(s_ for _, s_ in mh) < 5.0
+                    and now - last_stuck > 1.5):
+                last_stuck = now
+                mh.clear()
+                om.add(sc.player + last_v * 30.0, cam.C, now)      # remember the spot we just hit as an obstacle
+                sc.obstacles = om.screen_positions(cam.C, now)
+                side = np.array([-last_v[1], last_v[0]])
+                dg_ = pl.danger_at(sc, np.array([sc.player + side * 55.0, sc.player - side * 55.0]), sc.enemies)
+                esc_v = side if dg_[0] <= dg_[1] else -side          # slide sideways toward the less dangerous side
+                esc_until = now + 0.9
+                pl.prev = None
+                pl.flip(now)
+                print(f"[{time.strftime('%H:%M:%S')}] STUCK -> remembering obstacle, sliding sideways")
+
+            # --- bottom-right skill: big enough swarm + enough waves + off cooldown -> tap ---
+            if cfg["skill_enabled"] and now - st.last_skill >= cfg["skill_cooldown"]:
+                wave = cfg["start_wave"] + st.nexts
+                d = sc.mm_dots
+                near = int((np.hypot(d[:, 0] - sc.player[0], d[:, 1] - sc.player[1]) <= cfg["skill_radius"]).sum()) if len(d) else 0
+                if wave >= cfg["skill_min_wave"] and near >= cfg["skill_min_enemies"]:
+                    adb.tap(W - cfg["skill_btn"][0] * W, H - cfg["skill_btn"][1] * W)
+                    st.last_skill = time.time()
+                    st.skills += 1
+                    print(f"[{time.strftime('%H:%M:%S')}] tap SKILL (#{st.skills}) wave~{wave}, {near} enemies near")
+                    continue
+
+            hook.state = "game"
+            pl.bold = cfg["bold_below_wave"] > 0 and (cfg["start_wave"] + st.nexts) < cfg["bold_below_wave"]
+            v, mode = pl.plan(sc, now, go_far=go_far)
+            if pl.chest_giveup_pos is not None:
+                cmem.blacklist_near(pl.chest_giveup_pos, cam.C, now)
+                print(f"[{time.strftime('%H:%M:%S')}] giving up chest (chased over {pl.cfg.chest_giveup:.0f}s without reaching it)")
+            if v is not None and now < esc_until and not pl.urgent:
+                v = esc_v                                   # sliding out of the stuck spot
+                mode += "!slide"
+            hook.mode = mode
+            last_v = None if v is None else np.asarray(v, float)
+            if v is None:
+                adb.release()
+            else:
+                adb.hold(ax, ay, ax + v[0] * rad, ay + v[1] * rad, urgent=pl.urgent)
+            if now - last_log > 6:
+                print(f"[{time.strftime('%H:%M:%S')}] {mode:18s} enemies={len(sc.enemies):3d} bullets={len(sc.bullets)} "
+                      f"items={len(sc.gems) + len(sc.items)}/{pl.gem_n}chests={len(sc.chest_mem) if sc.chest_mem is not None else 0}{'*' if sc.chest is not None else ''} boss={'Y' if sc.boss is not None else '-'} "
+                      f"pending={adb.pending}")
+                last_log = now
+            time.sleep(max(0.0, cfg["tick"] * (0.5 if pl.urgent else 1.0) - (time.time() - t0)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            adb.release()
+        except BaseException:
+            pass
+        print(f"Stopped. {st.runs} runs in {int((time.time() - st.t0) / 60)} minutes.")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["run", "calibrate", "analyze", "snap"])
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("-s", "--serial", help="adb device serial (e.g. 127.0.0.1:16384)")
+    ap.add_argument("--touch", choices=["motionevent", "swipe"], default="motionevent")
+    ap.add_argument("--config", help="separate config file for this window (default config.json)")
+    ap.add_argument("--workdir", help="separate folder for debug/unknown/snap images")
+    ap.add_argument("--name", help="label placed before each log line")
+    ap.add_argument("--threads", type=int, help="OpenCV thread count (multi-window: 1)")
+    a = ap.parse_args()
+    setup_instance(a)
+    {"run": cmd_run, "calibrate": cmd_calibrate, "analyze": cmd_analyze, "snap": cmd_snap}[a.cmd](a)

@@ -1,0 +1,27 @@
+{
+  "stick_anchor": [
+    0.3,
+    0.8
+  ],
+  "stick_radius": 0.1,
+  "tick": 0.25,
+  "move_interval": 0.3,
+  "far_timeout": 5.0,
+  "next_cooldown": 4.0,
+  "menu_timeout": 10.0,
+  "dialog_cooldown": 1.6,
+  "restart_tap": null,
+  "style": "balanced",
+  "booster": "health",
+  "skill_enabled": true,
+  "skill_btn": [
+    0.131,
+    0.204
+  ],
+  "skill_min_wave": 9,
+  "start_wave": 1,
+  "skill_min_enemies": 8,
+  "skill_radius": 260,
+  "skill_cooldown": 15.0,
+  "bold_below_wave": 16
+}

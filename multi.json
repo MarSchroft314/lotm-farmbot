@@ -1,0 +1,9 @@
+{
+  "threads": 1,
+  "stagger": 5,
+  "base_config": "config.json",
+  "instances": [
+    { "name": "acc1", "serial": "127.0.0.1:16384", "config": { "start_wave": 1, "tick": 0.3, "move_interval": 0.35 } },
+    { "name": "acc2", "serial": "127.0.0.1:16416", "config": { "start_wave": 1, "tick": 0.3, "move_interval": 0.35 } }
+  ]
+}

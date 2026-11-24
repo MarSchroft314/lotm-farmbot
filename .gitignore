@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+instances/
+instances.json
+*.log
+debug_out.png
+screen.png
+live.png
+unknown_*.png
+snap_*.png
