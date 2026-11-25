@@ -178,9 +178,10 @@ def detect_hud(img, hsv, cfg):
 
 
 def _detect_skill_info(hsv, w, h, skill_btn=(0.137, 0.168)):
-    """Sample bottom-right skill ring across standard (DPI 320) and compact (DPI 240) layouts. Returns (charge, ready, (cx, cy))."""
+    """Sample bottom-right skill ring across standard (DPI 320), video/full-ring (0.142, 0.159, 0.092), and compact (DPI 240) layouts. Returns (charge, ready, (cx, cy))."""
     cands = [
-        (skill_btn[0], skill_btn[1], 0.086),   # standard DPI 320 (e.g. BlueStacks Desktop 720x1280)
+        (0.142, 0.159, 0.092),                  # calibrated REWRITE FATE ring on 9:16 BlueStacks Desktop
+        (skill_btn[0], skill_btn[1], 0.086),    # standard DPI 320
         (0.082, 0.101, 0.056),                  # compact DPI 240 (e.g. BlueStacks 5 900x1600)
     ]
     best_charge = -1.0
@@ -196,14 +197,14 @@ def _detect_skill_info(hsv, w, h, skill_btn=(0.137, 0.168)):
             py = int(round(cy + r * np.sin(ang)))
             if 0 <= px < w and 0 <= py < h:
                 patch = hsv[max(0, py - 1):min(h, py + 2), max(0, px - 1):min(w, px + 2)]
-                if ((patch[:, :, 0] >= 110) & (patch[:, :, 0] <= 150) & (patch[:, :, 1] >= 50) & (patch[:, :, 2] >= 155)).any():
+                if ((patch[:, :, 0] >= 110) & (patch[:, :, 0] <= 155) & (patch[:, :, 1] >= 45) & (patch[:, :, 2] >= 140)).any():
                     lit += 1
         chg = lit / 36.0
         if chg > best_charge:
             best_charge = chg
             best_pos = (float(cx), float(cy))
     best_charge = max(0.0, best_charge)
-    return best_charge, best_charge >= 0.90, best_pos
+    return best_charge, best_charge >= 0.86, best_pos
 
 
 def detect_skill_charge(hsv, w, h, skill_btn=(0.137, 0.168)):
@@ -465,12 +466,19 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
     # --- chest ---
     chest, chest_src = find_chest(img, hsv, hud_bottom, cfg, player)
 
-    # --- purple ring warning of a boss attack (hollow ellipse ~100x70 ref, saturated purple border) ---
+    # --- purple & crimson ring warnings of a boss attack (hollow ellipse; Planner gates via boss_recent < 5s) ---
     pm = ((hh >= 128) & (hh <= 150) & (ss > 70) & (vv > 110)).astype(np.uint8) * 255 & play
     pm = cv2.dilate(pm, np.ones((3, 3), np.uint8))
     zones = []
     for x, y, bw, bh, a, c in _components(pm, 300):
         if 55 <= bw <= 160 and 38 <= bh <= 115 and 1.1 <= bw / bh <= 2.0 and 0.08 <= a / (bw * bh) <= 0.55:
+            zones.append((x + bw / 2.0, y + bh / 2.0, bw / 2.0, bh / 2.0))
+    rz_play = play.copy()
+    cv2.ellipse(rz_play, (int(player[0]), int(player[1] - 10)), (22, 34), 0, 0, 360, 0, -1)
+    rm = (((hh <= 8) | (hh >= 168)) & (ss >= 80) & (vv >= 62) & (vv <= 185)).astype(np.uint8) * 255 & rz_play
+    rm = cv2.dilate(rm, np.ones((5, 5), np.uint8))
+    for x, y, bw, bh, a, c in _components(rm, 350):
+        if 75 <= bw <= 165 and 55 <= bh <= 125 and 0.9 <= bw / bh <= 1.8 and 0.08 <= a / (bw * bh) <= 0.48:
             zones.append((x + bw / 2.0, y + bh / 2.0, bw / 2.0, bh / 2.0))
 
     # --- grayscale play-area image (downscaled) to measure camera shift between 2 frames -> remember dropped item positions ---

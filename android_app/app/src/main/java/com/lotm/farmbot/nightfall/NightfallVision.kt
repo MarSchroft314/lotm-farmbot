@@ -95,8 +95,8 @@ object NightfallVision {
         }
         val redClosed = ColorMath.closeRect(redMask, w, h, 9, 3)
         var hp: Blob? = null
-        for (b in ColorMath.connectedComponents(redClosed, w, h, minArea = 28)) {
-            if (b.w >= 28 && b.h in 5..26 && b.area >= 0.60f * b.w * b.h && (hp == null || b.w > hp.w)) {
+        for (b in ColorMath.connectedComponents(redClosed, w, h, minArea = 12)) {
+            if (b.w >= 12 && b.h in 5..26 && b.area >= 0.60f * b.w * b.h && (hp == null || b.w > hp.w)) {
                 hp = b
             }
         }
@@ -245,11 +245,12 @@ object NightfallVision {
 
     private fun detectSkillInfo(w: Int, h: Int, hh: IntArray, ss: IntArray, vv: IntArray): Triple<Float, Boolean, Pt2> {
         val cands = listOf(
+            Triple(0.142f, 0.159f, 0.092f),
             Triple(0.137f, 0.168f, 0.086f),
             Triple(0.082f, 0.101f, 0.056f),
         )
         var bestCharge = -1f
-        var bestPos = Pt2(w - 0.137f * w, h - 0.168f * w)
+        var bestPos = Pt2(w - 0.142f * w, h - 0.159f * w)
         for ((bx, by, br) in cands) {
             val cx = w - bx * w
             val cy = h - by * w
@@ -265,7 +266,7 @@ object NightfallVision {
                         val row = yy * w
                         for (xx in max(0, px - 1)..min(w - 1, px + 1)) {
                             val idx = row + xx
-                            if (hh[idx] in 110..150 && ss[idx] >= 50 && vv[idx] >= 155) {
+                            if (hh[idx] in 110..155 && ss[idx] >= 45 && vv[idx] >= 140) {
                                 hit = true
                                 break
                             }
@@ -282,7 +283,7 @@ object NightfallVision {
             }
         }
         bestCharge = max(0f, bestCharge)
-        return Triple(bestCharge, bestCharge >= 0.90f, bestPos)
+        return Triple(bestCharge, bestCharge >= 0.86f, bestPos)
     }
 
     private fun minimapEnemies(
@@ -703,7 +704,7 @@ object NightfallVision {
             }
         }
 
-        // Purple warning zones
+        // Purple & crimson boss attack warning zones (Planner filters with bossRecent < 5s)
         val zoneMask = ColorMath.dilateRect(
             ByteArray(w * h) { i -> if (play[i].toInt() != 0 && hh[i] in 128..150 && ss[i] > 70 && vv[i] > 110) 1 else 0 },
             w, h, 3, 3
@@ -713,6 +714,30 @@ object NightfallVision {
             val asp = b.w.toFloat() / max(1, b.h)
             val fill = b.area.toFloat() / max(1, b.w * b.h)
             if (b.w in 55..160 && b.h in 38..115 && asp in 1.1f..2.0f && fill in 0.08f..0.55f) {
+                zones.add(PurpleZone(b.x + b.w / 2f, b.y + b.h / 2f, b.w / 2f, b.h / 2f))
+            }
+        }
+        val coatCy = player.y - 10f
+        val redZoneRaw = ByteArray(w * h)
+        for (yy in 0 until h) {
+            val dy = (yy - coatCy) / 34f
+            val dy2 = dy * dy
+            val row = yy * w
+            for (xx in 0 until w) {
+                val i = row + xx
+                if (play[i].toInt() == 0) continue
+                val dx = (xx - player.x) / 22f
+                if (dx * dx + dy2 <= 1f) continue
+                if ((hh[i] <= 8 || hh[i] >= 168) && ss[i] >= 80 && vv[i] in 62..185) {
+                    redZoneRaw[i] = 1
+                }
+            }
+        }
+        val redZoneMask = ColorMath.dilateRect(redZoneRaw, w, h, 5, 5)
+        for (b in ColorMath.connectedComponents(redZoneMask, w, h, minArea = 350)) {
+            val asp = b.w.toFloat() / max(1, b.h)
+            val fill = b.area.toFloat() / max(1, b.w * b.h)
+            if (b.w in 75..165 && b.h in 55..125 && asp in 0.9f..1.8f && fill in 0.08f..0.48f) {
                 zones.add(PurpleZone(b.x + b.w / 2f, b.y + b.h / 2f, b.w / 2f, b.h / 2f))
             }
         }

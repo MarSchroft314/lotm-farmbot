@@ -102,12 +102,24 @@ class NightfallPlanner(val cfg: PlanCfg) {
 
         fun makeCfg(style: String, lootPriority: String): PlanCfg {
             val c = PlanCfg()
-            when (style) {
+            when (style.trim().lowercase()) {
                 "safe" -> {
                     c.gemSafe = 110f; c.gemPathMax = 0.7f; c.gemPull = 1.4f; c.wEnemy = 1.9f
                 }
                 "greedy" -> {
                     c.hpBoldMin = 0f; c.hpLootMin = 0f; c.hpChestCautious = 0f
+                }
+                "aggresive", "aggressive" -> {
+                    c.rHorde = 96f; c.rBoss = 135f
+                    c.wEnemy = 1.05f; c.wContact = 1.85f; c.panicDens = 2.0f; c.gridMinPts = 38
+                    c.flipMin = 9.0; c.flipMax = 20.0; c.stick = 0.42f
+                    c.wBullet = 3.2f; c.wLine = 3.0f; c.urgentDist = 140f
+                    c.wCenter = 2.2f; c.wallMargin = 105f; c.wWall = 5.0f; c.wCorner = 7.5f
+                    c.gemSafe = 48f; c.gemPull = 2.5f; c.gemPullFree = 3.4f; c.gemPathMax = 1.9f
+                    c.boldEnemyScale = 0.40f; c.boldGemSafe = 18f; c.boldGemDanger = 2.8f
+                    c.boldGemPathMax = 3.0f; c.boldPull = 3.4f
+                    c.hpBoldMin = 0.55f; c.hpLootMin = 0.35f; c.hpChestCautious = 0.45f
+                    c.chestPull = 2.6f; c.chestGiveup = 10.0
                 }
             }
             c.lootPriority = lootPriority
@@ -515,7 +527,11 @@ class NightfallPlanner(val cfg: PlanCfg) {
         } else if (hasHorde) {
             focal = clusterFocal(E, P); mode = "horde"
         }
-        if (goFar) r = cfg.rFar
+        if (goFar) {
+            r = cfg.rFar
+        } else if (cfg.rHorde <= 105f && hp != null && hp < cfg.hpBoldMin) {
+            r += 35f
+        }
 
         var want = Pt2(0f, 0f)
         if (focal != null) {
@@ -527,7 +543,8 @@ class NightfallPlanner(val cfg: PlanCfg) {
                 if (d < r) t * 0.35f + u * (-1.2f) else t * 0.4f
             } else {
                 val k = ((d - r) / 60f).coerceIn(-1f, 1f)
-                t + u * (1.4f * k)
+                val pullK = if (cfg.rHorde <= 105f && k > 0f && (hp == null || hp >= cfg.hpBoldMin)) 1.75f * k else 1.4f * k
+                t + u * pullK
             }
         } else if (sc.minimapDir != null) {
             want += sc.minimapDir

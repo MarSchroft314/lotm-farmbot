@@ -740,7 +740,10 @@ def cmd_run(args):
     no_hud_streak = 0
     last_repress = 0.0
     no_cam_hits = 0
-    prefer = (cfg.get("booster", "health"),)      # health | damage | crit | critdmg
+    def _prefer_tuple(b):
+        return ("damage", "critdmg", "crit", "health") if b == "damage" else (b,)
+    _is_aggr = str(cfg.get("style", "")).strip().lower() in ("aggresive", "aggressive")
+    prefer = _prefer_tuple(cfg.get("booster", "health"))      # health | damage | crit | critdmg
     print(f"Card pick after wave 10/20/30: {prefer[0]}")
     nohud_sleep = 1.0
     last_log = 0.0
@@ -765,6 +768,7 @@ def cmd_run(args):
                 base_cfg.loot_priority = cfg.get("loot_priority", "balanced")
                 pl = Planner(make_cfg(cfg.get("style", "balanced")))
                 pl.cfg.loot_priority = cfg.get("loot_priority", "balanced")
+                _is_aggr = str(cfg.get("style", "")).strip().lower() in ("aggresive", "aggressive")
                 last_adapt_wave = None
                 print("New play style:", cfg.get("style"))
             if "loot_priority" in ch:
@@ -772,7 +776,7 @@ def cmd_run(args):
                 pl.cfg.loot_priority = base_cfg.loot_priority
                 print("New loot priority:", pl.cfg.loot_priority)
             if "booster" in ch:
-                prefer = (cfg.get("booster", "health"),)
+                prefer = _prefer_tuple(cfg.get("booster", "health"))
                 print("New card pick:", prefer[0])
 
             # --- Random Divination quiz (handle before classify_screen so NEXT QUESTION gold pill is never misclicked) ---
@@ -889,14 +893,15 @@ def cmd_run(args):
             bf.filter(sc, cam.C, cam.ok, now)
             sc.obstacles = om.screen_positions(cam.C, now)
 
-            # --- Next Wave: by default never tap Continue early; gather remaining loot and let the timer advance the wave ---
+            # --- Next Wave: Aggressive mode actively taps Continue +N after brief loot sweep ---
             go_far = False
-            if cfg.get("tap_next_wave", False):
+            eff_tap_next = bool(cfg.get("tap_next_wave", False)) or _is_aggr
+            if eff_tap_next:
                 if sc.next_btn and now - last_next > cfg["next_cooldown"]:
                     next_seen_since = next_seen_since or now
                     sweep_nearby = False
                     is_lf = (pl.cfg.loot_priority == "loot_first")
-                    grace = max(cfg["next_loot_grace"], 12.0) if is_lf else cfg["next_loot_grace"]
+                    grace = 3.5 if _is_aggr else (max(cfg["next_loot_grace"], 12.0) if is_lf else cfg["next_loot_grace"])
                     sweep_r = 380.0 if is_lf else 260.0
                     max_gd = 0.9 if is_lf else 0.8
                     if (now - next_seen_since < grace
@@ -916,7 +921,8 @@ def cmd_run(args):
                         P = sc.player
                         cl = Planner.cluster_focal(sc.enemies, P) if len(sc.enemies) >= 3 else None
                         far_enough = cl is None or np.linalg.norm(cl - P) >= pl.cfg.R_far * 0.9
-                        if far_enough or now - far_since > cfg["far_timeout"]:
+                        far_lim = 3.0 if _is_aggr else cfg["far_timeout"]
+                        if far_enough or now - far_since > far_lim:
                             adb.tap(sc.next_btn[0] * sc.scale, sc.next_btn[1] * sc.scale)
                             st.nexts += 1
                             print(f"[{time.strftime('%H:%M:%S')}] tap Next Wave (#{st.nexts})")
@@ -975,12 +981,14 @@ def cmd_run(args):
                 pl.flip(now)
                 print(f"[{time.strftime('%H:%M:%S')}] STUCK -> remembering obstacle, sliding sideways")
 
-            # --- bottom-right skill (Gale Volley): tap when visually ready + enemies/boss near + off cooldown ---
-            if cfg["skill_enabled"] and now - st.last_skill >= cfg["skill_cooldown"] and wave >= cfg["skill_min_wave"]:
+            # --- bottom-right skill (Gale Volley / Rewrite Fate): tap when visually ready + enemies/boss near + off cooldown ---
+            sk_cd = min(cfg["skill_cooldown"], 2.5) if _is_aggr else cfg["skill_cooldown"]
+            sk_min_e = min(cfg["skill_min_enemies"], 2) if _is_aggr else cfg["skill_min_enemies"]
+            if cfg["skill_enabled"] and now - st.last_skill >= sk_cd and wave >= cfg["skill_min_wave"]:
                 d = sc.mm_dots
                 near = int((np.hypot(d[:, 0] - sc.player[0], d[:, 1] - sc.player[1]) <= cfg["skill_radius"]).sum()) if len(d) else 0
-                low_hp_trig = (sc.hp_frac is not None and sc.hp_frac < 0.65 and near >= 2)
-                if sc.skill_ready and (near >= cfg["skill_min_enemies"] or sc.boss is not None or low_hp_trig):
+                low_hp_trig = (sc.hp_frac is not None and sc.hp_frac < (0.75 if _is_aggr else 0.65) and near >= (1 if _is_aggr else 2))
+                if sc.skill_ready and (near >= sk_min_e or sc.boss is not None or low_hp_trig):
                     if getattr(sc, "skill_pos", None) is not None:
                         adb.tap(sc.skill_pos[0] * sc.scale, sc.skill_pos[1] * sc.scale)
                     else:
@@ -995,7 +1003,9 @@ def cmd_run(args):
                     continue
 
             hook.state = "game"
-            bold_cap = cfg["bold_below_wave"] if cfg.get("style") == "greedy" else min(cfg["bold_below_wave"], obs.bold_cap_wave(cfg["bold_below_wave"]))
+            bold_cap = (max(cfg["bold_below_wave"], 20) if _is_aggr
+                        else (cfg["bold_below_wave"] if cfg.get("style") == "greedy"
+                              else min(cfg["bold_below_wave"], obs.bold_cap_wave(cfg["bold_below_wave"]))))
             pl.bold = cfg["bold_below_wave"] > 0 and wave < bold_cap
             v, mode = pl.plan(sc, now, go_far=go_far)
             if pl.loot_giveup_pos is not None:

@@ -79,7 +79,7 @@ class MainActivity : AppCompatActivity() {
     private var bindingControls = false
     private var pendingModeAfterCapture: BotRunMode = BotRunMode.IDLE
 
-    private val styleOptions = listOf("greedy", "balanced", "safe")
+    private val styleOptions = listOf("Aggresive", "greedy", "balanced", "safe")
     private val lootOptions = listOf("loot_first", "balanced")
     private val boosterOptions = listOf("damage", "health", "crit", "critdmg")
     private val onlineModeOptions = listOf("auto", "always")

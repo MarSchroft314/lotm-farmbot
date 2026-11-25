@@ -423,6 +423,7 @@ class BotForegroundService : Service() {
         var frames = 0
         var fpsStartMs = SystemClock.uptimeMillis()
         var fps = 0f
+        var noHudStreak = 0
 
         BotLogBus.log("Nightfall Farm started | style=${cfg.style} | loot=${cfg.lootPriority} | booster=${cfg.booster}")
 
@@ -441,10 +442,15 @@ class BotForegroundService : Service() {
                     BotLogBus.log("Updated planner style=${newCfg.style}, loot=${newCfg.lootPriority}")
                 }
                 cfg = newCfg
+                val isAggr = isAggresiveStyle(cfg.style)
                 quizSession.online = cfg.quizOnline
                 quizSession.onlineMode = cfg.quizOnlineMode
                 quizSession.apiKey = cfg.quizApiKey
-                val prefer = listOf(cfg.booster)
+                val prefer = if (cfg.booster == "damage") {
+                    listOf("damage", "critdmg", "crit", "health")
+                } else {
+                    listOf(cfg.booster)
+                }
 
                 val w0 = bmp.width
                 val h0 = bmp.height
@@ -457,6 +463,7 @@ class BotForegroundService : Service() {
                 if (cfg.quizEnabled) {
                     val (okQ, cys) = QuizVisuals.isQuizScreen(pixels, w0, h0)
                     if (okQ) {
+                        noHudStreak = 0
                         touch.release()
                         cam.reset(); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.resetRun()
                         val ocrScan = quizOcr.scan(bmp)
@@ -482,7 +489,9 @@ class BotForegroundService : Service() {
                 if (scr.gold != null && now - quizSession.lastSeenQuizTs < 25.0) {
                     val ocrScan = quizOcr.scan(bmp)
                     if (!QuizVisuals.isSafePostQuizGold(ocrScan, h0)) {
+                        noHudStreak = 0
                         touch.release()
+                        quizSession.lastSeenQuizTs = now
                         if (now - lastGuardLog > 5.0) {
                             BotLogBus.log("[QUIZ] Post-divination summary guard (protecting coins)")
                             lastGuardLog = now
@@ -494,6 +503,7 @@ class BotForegroundService : Service() {
                 }
 
                 if (scr.any) {
+                    noHudStreak = 0
                     touch.release()
                     cam.reset(); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.resetRun()
                     if (now - lastDialog >= 1.6) {
@@ -547,6 +557,11 @@ class BotForegroundService : Service() {
                 // 3. Nightfall Arena Vision
                 val sc = NightfallVision.analyze(pixels, w0, h0)
                 if (!sc.hudOk) {
+                    noHudStreak++
+                    if (noHudStreak < 3) {
+                        delay(180L)
+                        continue
+                    }
                     touch.release()
                     cam.reset(); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.resetRun()
                     BotLogBus.updateStatus {
@@ -555,6 +570,7 @@ class BotForegroundService : Service() {
                     delay(650L)
                     continue
                 }
+                noHudStreak = 0
 
                 // 4. Tracking & Memory Update
                 cam.update(sc.trackGray, sc.trackW, sc.trackH)
@@ -588,12 +604,13 @@ class BotForegroundService : Service() {
 
                 // 5. Wave Progression & Next Wave Button
                 var goFar = false
-                if (cfg.tapNextWave) {
+                val effTapNext = cfg.tapNextWave || isAggr
+                if (effTapNext) {
                     if (sc.nextBtn != null && now - lastNext > 4.0) {
                         nextSeenSince = nextSeenSince ?: now
                         var sweepNearby = false
                         val isLf = pl.cfg.lootPriority == "loot_first"
-                        val grace = if (isLf) 12.0 else 8.0
+                        val grace = if (isAggr) 3.5 else if (isLf) 12.0 else 8.0
                         val sweepR = if (isLf) 380f else 260f
                         val maxGd = if (isLf) 0.9f else 0.8f
                         if (now - nextSeenSince!! < grace && (sc.hpFrac == null || sc.hpFrac >= pl.cfg.hpBoldMin) && vis.isNotEmpty()) {
@@ -612,7 +629,8 @@ class BotForegroundService : Service() {
                             farSince = farSince ?: now
                             val cl = if (sc.enemies.size >= 3) NightfallPlanner.clusterFocal(sc.enemies, sc.player) else null
                             val farEnough = cl == null || (cl - sc.player).norm() >= pl.cfg.rFar * 0.9f
-                            if (farEnough || now - farSince!! > 5.0) {
+                            val farLim = if (isAggr) 3.0 else 5.0
+                            if (farEnough || now - farSince!! > farLim) {
                                 touch.tap(captureManager.toDisplayX(sc.nextBtn.x * sc.scale), captureManager.toDisplayY(sc.nextBtn.y * sc.scale))
                                 waveAdvances += 1
                                 BotLogBus.log("tap Next Wave (#$waveAdvances)")
@@ -660,6 +678,7 @@ class BotForegroundService : Service() {
                 if (mh.size >= 4 && (mh.last().first - mh.first().first) >= 0.85 && mh.sumOf { it.second.toDouble() } < 5.0 && now - lastStuck > 1.5) {
                     lastStuck = now
                     mh.clear()
+                    touch.release()
                     val lv = lastV!!
                     om.add(sc.player + lv * 30f, cam.c, now)
                     sc.obstacles = om.screenPositions(cam.c, now)
@@ -672,16 +691,18 @@ class BotForegroundService : Service() {
                     BotLogBus.log("STUCK -> remembering obstacle, sliding sideways")
                 }
 
-                // 7. Bottom-right Skill (Gale Volley)
-                if (cfg.skillEnabled && now - lastSkill >= 4.0 && wave >= cfg.skillMinWave) {
+                // 7. Bottom-right Skill (Gale Volley / Rewrite Fate)
+                val skCd = if (isAggr) 2.5 else 4.0
+                val skMinE = if (isAggr) 2 else 3
+                if (cfg.skillEnabled && now - lastSkill >= skCd && wave >= cfg.skillMinWave) {
                     val near = sc.mmDots.count { (it - sc.player).norm() <= 260f }
-                    val lowHpTrig = sc.hpFrac != null && sc.hpFrac < 0.65f && near >= 2
-                    if (sc.skillReady && (near >= 3 || sc.boss != null || lowHpTrig)) {
+                    val lowHpTrig = sc.hpFrac != null && sc.hpFrac < (if (isAggr) 0.75f else 0.65f) && near >= (if (isAggr) 1 else 2)
+                    if (sc.skillReady && (near >= skMinE || sc.boss != null || lowHpTrig)) {
                         val sp = sc.skillPos
                         if (sp != null) {
                             touch.tap(captureManager.toDisplayX(sp.x * sc.scale), captureManager.toDisplayY(sp.y * sc.scale))
                         } else {
-                            touch.tap(dispW - 0.137f * dispW, dispH - 0.168f * dispW)
+                            touch.tap(dispW - 0.142f * dispW, dispH - 0.159f * dispW)
                         }
                         lastSkill = now
                         skillsUsed++
@@ -693,7 +714,7 @@ class BotForegroundService : Service() {
                 }
 
                 // 8. Planner + Joystick Control
-                pl.bold = wave < 16
+                pl.bold = wave < (if (isAggr) 20 else 16)
                 var (v, modeStr) = pl.plan(sc, now, goFar = goFar)
                 pl.lootGiveupPos?.let { mem.blacklistNear(it, cam.c, now) }
                 pl.chestGiveupPos?.let {
@@ -775,6 +796,9 @@ class BotForegroundService : Service() {
             )
         }
     }
+
+    private fun isAggresiveStyle(style: String): Boolean =
+        style.equals("Aggresive", ignoreCase = true) || style.equals("aggressive", ignoreCase = true)
 
     private fun nowSec(): Double = SystemClock.uptimeMillis() / 1000.0
 

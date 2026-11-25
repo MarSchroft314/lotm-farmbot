@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 
 data class BotConfig(
-    val style: String = "greedy",
+    val style: String = "Aggresive",
     val lootPriority: String = "loot_first",
     val booster: String = "damage",
     val skillEnabled: Boolean = true,
@@ -22,7 +22,7 @@ class BotSettings(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): BotConfig = BotConfig(
-        style = prefs.getString(KEY_STYLE, "greedy") ?: "greedy",
+        style = prefs.getString(KEY_STYLE, "Aggresive") ?: "Aggresive",
         lootPriority = prefs.getString(KEY_LOOT_PRIORITY, "loot_first") ?: "loot_first",
         booster = prefs.getString(KEY_BOOSTER, "damage") ?: "damage",
         skillEnabled = prefs.getBoolean(KEY_SKILL_ENABLED, true),

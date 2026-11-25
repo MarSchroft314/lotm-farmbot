@@ -220,4 +220,34 @@ class QuizEngineTest {
         assertTrue("Expected non-empty planner mode string", mode.isNotEmpty())
         assertTrue("Expected direction to lean toward right-side XP gem", dir!!.x > 0f)
     }
+
+    @Test
+    fun aggressiveStyleAndHpAwareSpacing() {
+        val cfg = NightfallPlanner.makeCfg("Aggresive", "loot_first")
+        assertEquals(96f, cfg.rHorde, 0.01f)
+        assertEquals(0.55f, cfg.hpBoldMin, 0.01f)
+
+        val enemies = listOf(Pt2(200f, 270f), Pt2(205f, 272f), Pt2(195f, 268f)) // focal ~130px north of player(200, 400)
+        fun mkScene(hp: Float) = Scene(
+            scale = 1.8f, w = 400, h = 711, player = Pt2(200f, 400f),
+            enemies = enemies, boss = null, bullets = emptyList(), bulletDirs = mutableListOf(),
+            bulletCore = emptyList(), gems = emptyList(), items = emptyList(), hearts = emptyList(),
+            fire = emptyList(), nextBtn = null, minimapDir = null, mmDots = emptyList(),
+            hpFrac = hp, hudOk = true, voidMask = null, chest = null, chestSrc = "",
+            zones = emptyList(), trackGray = null, trackW = 0, trackH = 0,
+            skillCharge = null, skillReady = false, skillPos = null,
+        )
+
+        val healthyPl = NightfallPlanner(NightfallPlanner.makeCfg("Aggresive", "loot_first"))
+        val (dHealthy, _) = healthyPl.plan(mkScene(0.90f), now = 1.0, goFar = false)
+        assertNotNull(dHealthy)
+        assertTrue("Healthy Aggresive closes in toward enemy at 130px (y=${dHealthy!!.y})", dHealthy.y < 0f)
+
+        // At 110px dist with low HP (0.40 < 0.55), R expands 96->131 so player backs off south (y > 0)
+        val hurtPl = NightfallPlanner(NightfallPlanner.makeCfg("Aggresive", "loot_first"))
+        val hurtScene = mkScene(0.40f).copy(enemies = listOf(Pt2(200f, 290f), Pt2(205f, 292f), Pt2(195f, 288f)))
+        val (dHurt, _) = hurtPl.plan(hurtScene, now = 1.0, goFar = false)
+        assertNotNull(dHurt)
+        assertTrue("Low-HP Aggresive backs away at 110px (y=${dHurt!!.y})", dHurt.y > 0f)
+    }
 }

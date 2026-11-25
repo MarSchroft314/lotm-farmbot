@@ -24,7 +24,7 @@ BOT = os.environ.get("FARMBOT_BOT", os.path.join(HERE, "bot.py"))     # (environ
 STORE = os.path.join(HERE, "instances.json")
 INST_DIR = os.path.join(HERE, "instances")
 
-STYLES = ["balanced", "safe", "greedy"]
+STYLES = ["balanced", "safe", "greedy", "Aggresive"]
 LOOT_MODES = ["balanced", "loot_first", "gold", "xp", "safe_only"]
 BOOSTERS = ["health", "damage", "crit", "critdmg"]
 DEFAULT_SETTINGS = {"adb_dir": "C:\\adb\\platform-tools" if os.name == "nt" else "", "tick": 0.3, "move_interval": 0.35,

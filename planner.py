@@ -106,12 +106,33 @@ PRESETS = {
     "safe": dict(gem_safe=110, gem_path_max=0.7, gem_pull=1.4, w_enemy=1.9),
     "balanced": dict(gem_safe=80, gem_path_max=1.1, gem_pull=2.1, w_enemy=2.4, gem_pull_free=3.0),
     "greedy": dict(hp_bold_min=0.0, hp_loot_min=0.0, hp_chest_cautious=0.0),   # pick up most aggressively, accept taking more hits (matches original greedy)
+    "Aggresive": dict(
+        R_horde=96.0, R_boss=135.0,
+        w_enemy=1.05, w_contact=1.85, panic_dens=2.0, grid_min_pts=38,
+        flip_min=9.0, flip_max=20.0, stick=0.42,
+        w_bullet=3.2, w_line=3.0, urgent_dist=140.0,
+        w_center=2.2, wall_margin=105.0, w_wall=5.0, w_corner=7.5,
+        gem_safe=48.0, gem_pull=2.5, gem_pull_free=3.4, gem_path_max=1.9,
+        bold_enemy_scale=0.40, bold_gem_safe=18.0, bold_gem_danger=2.8, bold_gem_path_max=3.0, bold_pull=3.4,
+        hp_bold_min=0.55, hp_loot_min=0.35, hp_chest_cautious=0.45,
+        chest_pull=2.6, chest_giveup=10.0,
+    ),
 }
+
+
+def norm_style(style="balanced"):
+    s = str(style or "balanced").strip().lower()
+    if s in ("aggresive", "aggressive"):
+        return "Aggresive"
+    if s in ("safe", "balanced", "greedy"):
+        return s
+    return "balanced"
 
 
 def make_cfg(style="balanced"):
     cfg = PlanCfg()
-    for k, v in PRESETS.get(style, PRESETS["balanced"]).items():
+    key = norm_style(style)
+    for k, v in PRESETS.get(key, PRESETS["balanced"]).items():
         setattr(cfg, k, v)
     return cfg
 
@@ -475,6 +496,8 @@ class Planner:
             focal, mode = self.cluster_focal(E, P), "horde"
         if go_far:
             R = c.R_far
+        elif c.R_horde <= 105.0 and hp is not None and hp < c.hp_bold_min:
+            R = R + 35.0
 
         want = np.zeros(2)
         if focal is not None:
@@ -486,7 +509,8 @@ class Planner:
                 want += (-1.2 * u + 0.35 * t) if d < R else 0.4 * t
             else:
                 k = max(-1.0, min(1.0, (d - R) / 60.0))
-                want += t + 1.4 * k * u
+                pull_k = 1.75 * k if (c.R_horde <= 105.0 and k > 0 and (hp is None or hp >= c.hp_bold_min)) else 1.4 * k
+                want += t + pull_k * u
         elif sc.minimap_dir is not None:
             want += sc.minimap_dir            # enemies off-screen: head toward the red minimap dot
 

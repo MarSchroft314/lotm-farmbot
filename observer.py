@@ -417,11 +417,14 @@ class RoundObserver:
     def effective_offsets(self, wave):
         gl = self.profile.get("global", {})
         wv = self.profile.get("waves", {}).get(str(int(wave)), {})
+        st_low = str(self.style or "").strip().lower()
         eff = {}
         for k, cap in _OFFSET_CAPS.items():
             v = float(gl.get(k, 0.0)) + float(wv.get(k, 0.0))
-            if self.style == "greedy" and k in ("R_horde_add", "gem_safe_add"):
+            if st_low == "greedy" and k in ("R_horde_add", "gem_safe_add"):
                 v *= 0.5
+            elif st_low in ("aggresive", "aggressive") and k in ("R_horde_add", "gem_safe_add"):
+                v *= 0.45
             v = round(min(cap, v), 4)
             if v > 0.0:
                 eff[k] = v
