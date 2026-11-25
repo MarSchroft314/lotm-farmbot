@@ -609,6 +609,35 @@ class App(tk.Tk):
         else:
             a.request_stop()
 
+    def run_quiz_once(self, a):
+        if a.state not in ("stopped", "error"):
+            return messagebox.showinfo("Running", f"Stop '{a.name}' before launching standalone Quiz mode.")
+        a.write_config()
+        try:
+            os.remove(os.path.join(a.dir, "STOP"))
+        except OSError:
+            pass
+        env = a._env()
+        cmd = [sys.executable, "-u", BOT, "quiz", "-s", a.spec["serial"], "--config", a.cfg_path, "--workdir", a.dir]
+
+        def _worker():
+            a.log(f"launching standalone Quiz solver on {a.spec['serial']}", "info")
+            try:
+                kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, cwd=HERE, **kw)
+                assert p.stdout is not None
+                for ln in p.stdout:
+                    s = ln.rstrip()
+                    if s:
+                        a.log(s)
+                rc = p.wait()
+                a.log(f"Quiz solver exited (code {rc})", "info")
+            except Exception as e:
+                a.log(f"!! quiz solver failed: {e}", "err")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def spec_changed(self, a):
         a.write_config()
         self.persist()
@@ -821,6 +850,8 @@ class Card(tk.Frame):
         sw.pack(side="left", padx=4)
         sw.bind("<FocusOut>", lambda e: self.changed())
         sw.bind("<Return>", lambda e: self.changed())
+        self.quiz_btn = app.btn(row, "Quiz", lambda: app.run_quiz_once(a), fg=AMBER, width=6)
+        self.quiz_btn.pack(side="right", padx=(0, 6))
         self.run_btn = app.btn(row, "Start", lambda: app.toggle(a), fg=GREEN, bold=True, width=8)
         self.run_btn.pack(side="right", padx=(0, 6))
 

@@ -18,6 +18,7 @@ from vision import analyze, draw_debug, classify_screen, reset_strip
 from planner import Planner, PlanCfg, make_cfg
 from tracker import CamTracker, PickupMemory, ChestMemory, MapBounds, BulletFilter, ObstacleMemory
 from observer import RoundObserver
+from quiz_solver import QuizSession, is_quiz_screen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = HERE                     # folder for debug / unknown / snap images (one folder per window when running multiple accounts)
@@ -267,6 +268,7 @@ def load_cfg(path):
     cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
            "restart_tap": None, "far_timeout": 5.0, "tap_next_wave": False, "next_cooldown": 4.0, "next_loot_grace": 8.0,
            "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
+           "quiz_enabled": True,
            "booster": "health",
            # bottom-right skill (Gale Volley): tap when visually charged, enemies near, from wave `skill_min_wave`
            "skill_enabled": True, "skill_btn": [0.137, 0.168],   # distance from right / bottom edge, as a fraction of screen WIDTH
@@ -308,6 +310,61 @@ def cmd_snap(args):
     fn = os.path.join(WORK, time.strftime("snap_%H%M%S.png"))
     cv2.imwrite(fn, adb.screencap())
     print("saved", fn)
+
+
+def cmd_quiz(args):
+    tune_windows()
+    cfg = load_cfg(args.config or os.path.join(HERE, "config.json"))
+    adb = Adb(args.serial, args.touch, cfg["move_interval"])
+    quiz = QuizSession()
+    hook = Hook(WORK, args.config or os.path.join(HERE, "config.json"))
+    seen_quiz = False
+    non_quiz_streak = 0
+    wait_start = time.time()
+    warned_wait = False
+    print(f"[{time.strftime('%H:%M:%S')}] Quiz solver ready ({len(quiz.db)} entries in quiz_db.json). Scanning {args.serial or 'default device'}...")
+    try:
+        while True:
+            if hook.stop_requested():
+                print("Stop requested by app.")
+                break
+            img = adb.screencap()
+            if img is None:
+                time.sleep(0.35)
+                continue
+            now = time.time()
+            ok_q, cys = is_quiz_screen(img)
+            if ok_q:
+                seen_quiz = True
+                non_quiz_streak = 0
+                quiz.step(adb, img, now, cys=cys)
+            elif seen_quiz:
+                non_quiz_streak += 1
+                if non_quiz_streak >= 4:
+                    res = quiz.ocr.scan(img)
+                    scr_txt = " | ".join(ln["t"] for ln in res.get("lines", []) if ln.get("t"))
+                    print(f"[{time.strftime('%H:%M:%S')}] [QUIZ COMPLETE] Screen: {scr_txt or '(no text)'}")
+                    out_fn = os.path.join(WORK, "quiz_done_last.png")
+                    cv2.imwrite(out_fn, img)
+                    print(f"[{time.strftime('%H:%M:%S')}] Saved summary screenshot: {out_fn}")
+                    break
+            else:
+                if not warned_wait and now - wait_start > 15.0:
+                    print(f"[{time.strftime('%H:%M:%S')}] Waiting for RANDOM DIVINATION quiz screen...")
+                    warned_wait = True
+                if now - wait_start > 20.0:
+                    print(f"[{time.strftime('%H:%M:%S')}] No quiz screen detected within 20s; exiting.")
+                    break
+            time.sleep(0.35)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        quiz.close()
+        try:
+            adb.release()
+        except BaseException:
+            pass
+        print(f"[{time.strftime('%H:%M:%S')}] Quiz finished: answered={quiz.answered}, correct={quiz.correct}, newly_learned={quiz.learned_count}, db_total={len(quiz.db)}")
 
 
 class Stat:
@@ -415,6 +472,7 @@ def cmd_run(args):
     om = ObstacleMemory()
     obs = RoundObserver(WORK, style=cfg.get("style", "balanced"))
     obs.start_round(time.time())
+    quiz = QuizSession()
     prev_collected = 0
     last_adapt_wave = None
     last_img, last_sc = None, None
@@ -456,8 +514,33 @@ def cmd_run(args):
                 prefer = (cfg.get("booster", "health"),)
                 print("New card pick:", prefer[0])
 
+            # --- Random Divination quiz (handle before classify_screen so NEXT QUESTION gold pill is never misclicked) ---
+            if cfg.get("quiz_enabled", True):
+                ok_q, cys = is_quiz_screen(img)
+                if ok_q:
+                    hook.state, hook.mode = "quiz", "divination"
+                    hook.live(img)
+                    adb.release()
+                    no_hud_since = None
+                    cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
+                    prev_collected = 0
+                    last_adapt_wave = None
+                    quiz.step(adb, img, now, cys=cys)
+                    time.sleep(0.35)
+                    continue
+
             # --- death / leave / menu dialogs (check first, since the HUD is still faintly visible behind) ---
             scr = classify_screen(img, prefer=prefer)
+            if scr.gold is not None and now - quiz.last_seen_quiz_ts < 25.0:
+                if not quiz.is_safe_post_quiz_gold(img):
+                    hook.state, hook.mode = "quiz", "divination summary (coin guard)"
+                    hook.live(img)
+                    adb.release()
+                    if now - quiz.last_next_ts > 5.0:
+                        print(f"[{time.strftime('%H:%M:%S')}] [QUIZ] Divination finished — waiting on summary screen to protect coins")
+                        quiz.last_next_ts = now
+                    time.sleep(1.5)
+                    continue
             if scr.any:
                 hook.state, hook.mode = "menu", "dialog/menu"
                 hook.live(img)
@@ -666,6 +749,10 @@ def cmd_run(args):
         except Exception:
             pass
         try:
+            quiz.close()
+        except Exception:
+            pass
+        try:
             adb.release()
         except BaseException:
             pass
@@ -674,7 +761,7 @@ def cmd_run(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "calibrate", "analyze", "snap"])
+    ap.add_argument("cmd", choices=["run", "calibrate", "analyze", "snap", "quiz"])
     ap.add_argument("image", nargs="?")
     ap.add_argument("-s", "--serial", help="adb device serial (e.g. 127.0.0.1:16384)")
     ap.add_argument("--touch", choices=["motionevent", "swipe"], default="motionevent")
@@ -684,4 +771,4 @@ if __name__ == "__main__":
     ap.add_argument("--threads", type=int, help="OpenCV thread count (multi-window: 1)")
     a = ap.parse_args()
     setup_instance(a)
-    {"run": cmd_run, "calibrate": cmd_calibrate, "analyze": cmd_analyze, "snap": cmd_snap}[a.cmd](a)
+    {"run": cmd_run, "calibrate": cmd_calibrate, "analyze": cmd_analyze, "snap": cmd_snap, "quiz": cmd_quiz}[a.cmd](a)
