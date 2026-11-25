@@ -155,6 +155,11 @@ class Adb:
     def __init__(self, serial=None, touch="motionevent", move_interval=0.30):
         self.base = [os.environ.get("FARMBOT_ADB") or "adb"] + (["-s", serial] if serial else [])
         self.touch_mode = touch
+        if self.touch_mode == "motionevent":
+            sdk_out = self.run("shell", "getprop", "ro.build.version.sdk").stdout.decode(errors="ignore").strip()
+            if sdk_out.isdigit() and int(sdk_out) < 29:
+                self.touch_mode = "swipe"
+                print(f"Android SDK {sdk_out} (< 29) does not support input motionevent -> auto-switching touch mode to swipe")
         self.move_interval = move_interval
         self.sh = subprocess.Popen(self.base + ["shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
@@ -194,8 +199,14 @@ class Adb:
         return subprocess.run(self.base + list(a), capture_output=True, **_NOWIN, **kw)
 
     def size(self):
-        out = self.run("shell", "wm", "size").stdout.decode()
-        w, h = out.strip().split()[-1].split("x")
+        img = self.screencap()
+        if img is not None:
+            return int(img.shape[1]), int(img.shape[0])
+        out = self.run("shell", "wm", "size").stdout.decode(errors="ignore")
+        toks = out.strip().split()
+        if not toks or "x" not in toks[-1]:
+            raise SystemExit("Could not read screen size from ADB — check device connection")
+        w, h = toks[-1].split("x")
         return int(w), int(h)
 
     def screencap(self):
@@ -252,9 +263,10 @@ class Adb:
         else:   # swipe: old Android, the joystick is lifted between commands
             now = time.time()
             if self.pending == 0 and now >= self.swipe_end - 0.05:
-                ms = int(dur * 1000)
+                d_eff = 0.30 if urgent else min(dur, 0.45)
+                ms = max(80, int(d_eff * 1000))
                 self._w(f"input swipe {int(ax)} {int(ay)} {tgt[0]} {tgt[1]} {ms}")
-                self.swipe_end = now + dur
+                self.swipe_end = now + d_eff
 
     def release(self):
         if self.touch_mode == "motionevent" and self.down:
@@ -607,7 +619,8 @@ def cmd_run(args):
 
             # --- camera + remember dropped XP/items/hearts (even those that drifted off screen) ---
             cam.update(sc.track_gray)
-            if adb.down and not cam.ok:
+            is_moving = adb.down or (adb.touch_mode == "swipe" and now < adb.swipe_end)
+            if is_moving and not cam.ok:
                 bad_cam += 1
                 if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
                     mem.reset()
@@ -628,7 +641,7 @@ def cmd_run(args):
             sc.gems_vis = mem.seen_mask(now)
             cmem.update([(sc.chest, sc.chest_src)] if sc.chest is not None else [], cam.C, sc.player, sc.size, now)
             sc.chest_mem = cmem.screen_positions(cam.C)
-            if cam.ok or not adb.down:
+            if cam.ok or not is_moving:
                 mb.update(sc.void, cam.C, sc.size, now)
             sc.bounds = mb.screen(cam.C)
             bf.filter(sc, cam.C, cam.ok, now)
@@ -698,7 +711,7 @@ def cmd_run(args):
                     print(amsg)
 
             # --- stuck: pushing the joystick for ~1s but the background barely moves (rock, crystal, corner, blocked by enemies) ---
-            if adb.down and cam.ok and last_v is not None:
+            if is_moving and cam.ok and last_v is not None:
                 mh.append((now, float(np.hypot(*cam.shift))))
             else:
                 mh.clear()
