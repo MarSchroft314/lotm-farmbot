@@ -3470,5 +3470,316 @@
   {
     "q": "What happens in the five Epochs of LOTM history?",
     "a": "First Epoch Modern Collapse, Second Epoch Ancient Gods, Third Epoch Cataclysm & ASG, Fourth Epoch Four Emperors War, Fifth Epoch Iron & Steam"
+  },
+  {
+    "q": "What is Amon's characteristic appearance?",
+    "a": "Monocle",
+    "verified": true
+  },
+  {
+    "q": "What role did Danitz hold aboard the Golden Dream?",
+    "a": "Fourth boatswain",
+    "verified": true,
+    "chapter": "Chapter 504"
+  },
+  {
+    "q": "What did Ludwig's pathway allow him to devour?",
+    "a": "Rules and shallow concepts",
+    "verified": true
+  },
+  {
+    "q": "What unusual sensation did Klein experience shortly after drinking the Seer potion?",
+    "a": "Hearing murmurs",
+    "verified": true,
+    "chapter": "Chapter 31"
+  },
+  {
+    "q": "What must a Winner endure for an entire month?",
+    "a": "Constant bad luck",
+    "verified": true
+  },
+  {
+    "q": "Which pathway did Xio prefer to remain on rather than switch?",
+    "a": "Justiciar",
+    "verified": true
+  },
+  {
+    "q": "What was Klein's main destination after leaving the Southern Continent?",
+    "a": "Backlund",
+    "verified": true,
+    "chapter": "Chapter 966"
+  },
+  {
+    "q": "Which pathway's Sequence 9 is Prisoner?",
+    "a": "Chained",
+    "verified": true
+  },
+  {
+    "q": "What organization is Adam closely associated with?",
+    "a": "Twilight Hermit Order",
+    "verified": true
+  },
+  {
+    "q": "What must a Miracle Invoker build for their advancement ritual?",
+    "a": "A town of marionettes",
+    "verified": true
+  },
+  {
+    "q": "Which organization does Klein lead as The Fool?",
+    "a": "Tarot Club",
+    "verified": true
+  },
+  {
+    "q": "What happened merely from looking at the Devil's Oil Painting?",
+    "a": "Dizziness and mental weakness",
+    "verified": true,
+    "chapter": "Chapter 1293"
+  },
+  {
+    "q": "Which city did Klein primarily investigate during Volume 6?",
+    "a": "Silver City",
+    "verified": true
+  },
+  {
+    "q": "What was Groselle's Travels?",
+    "a": "A mystical book",
+    "verified": true,
+    "chapter": "Chapter 576"
+  },
+  {
+    "q": "Which pathway is neighboring to the Justiciar Pathway?",
+    "a": "Black Emperor",
+    "verified": true
+  },
+  {
+    "q": "Which pathway is most associated with controlling fate?",
+    "a": "Wheel of Fortune",
+    "verified": true
+  },
+  {
+    "q": "Which group investigated the disappearance of the train staff?",
+    "a": "Mandated Punishers",
+    "verified": true,
+    "chapter": "Chapter 971"
+  },
+  {
+    "q": "Which pathway did Leonard Mitchell follow?",
+    "a": "Darkness",
+    "verified": true
+  },
+  {
+    "q": "Who is the leader of the City of Silver exploration team?",
+    "a": "Colin Iliad",
+    "verified": true
+  },
+  {
+    "q": "Which identity did Klein use as a famous adventurer in the sea?",
+    "a": "Gehrman Sparrow",
+    "verified": true
+  },
+  {
+    "q": "Which shop did Klein recommend to Bogda for treatment?",
+    "a": "Lawson's Folk Herb Store",
+    "verified": true,
+    "chapter": "Chapter 82"
+  },
+  {
+    "q": "Which pathway specializes in obtaining and organizing knowledge?",
+    "a": "White Tower",
+    "verified": true
+  },
+  {
+    "q": "What did Susie do with Audrey's first Spectator potion?",
+    "a": "She drank it",
+    "verified": true
+  },
+  {
+    "q": "What did Daly teach Klein for summoning a messenger?",
+    "a": "A ritualistic magic",
+    "verified": true,
+    "chapter": "Chapter 148"
+  },
+  {
+    "q": "What was Bansy Harbor called in older records?",
+    "a": "Binsy Town",
+    "verified": true
+  },
+  {
+    "q": "Which artifact did Xio use to distort the battlefield rule?",
+    "a": "Solomon's Mask",
+    "verified": true
+  },
+  {
+    "q": "What was Madam Sharon's Sequence 6 potion name?",
+    "a": "Pleasure",
+    "verified": true
+  },
+  {
+    "q": "What Tarot Club codename did Leonard Mitchell receive?",
+    "a": "The Star",
+    "verified": true
+  },
+  {
+    "q": "In which region of Loen was Belltaine City located?",
+    "a": "Midseashire",
+    "verified": true
+  },
+  {
+    "q": "What did the suited clown's corpse briefly say after reviving?",
+    "a": "Hornacis",
+    "verified": true
+  },
+  {
+    "q": "Who advanced to Sequence 4 Secrets Sorcerer in this volume?",
+    "a": "Fors Wall",
+    "verified": true
+  },
+  {
+    "q": "What potion formula did Zaratul offer Klein?",
+    "a": "Bizarro Sorcerer",
+    "verified": true
+  },
+  {
+    "q": "Who hunted Trissy together with Viscount Stratford?",
+    "a": "Katarina Pelle",
+    "verified": true
+  },
+  {
+    "q": "What did Enuni split into during the battle?",
+    "a": "Multiple entities",
+    "verified": true
+  },
+  {
+    "q": "Who appeared after Klein fought Flora Jacob?",
+    "a": "Amon",
+    "verified": true
+  },
+  {
+    "q": "Which Sequence did Derrick reach after his promotion?",
+    "a": "Priest of Light",
+    "verified": true
+  },
+  {
+    "q": "Which three pathways belong to the Eternal Darkness group?",
+    "a": "Darkness, Death, Twilight Giant",
+    "verified": true
+  },
+  {
+    "q": "What did Madam Sharon's white bone statue represent?",
+    "a": "The Primordial Demoness",
+    "verified": true
+  },
+  {
+    "q": "What position did Alger Wilson receive after Mr. Fool's revelation?",
+    "a": "Pontiff of the Church of the Sea God",
+    "verified": true
+  },
+  {
+    "q": "Who was Klein's marionette used to interrogate Godotpos?",
+    "a": "Senor",
+    "verified": true
+  },
+  {
+    "q": "What grade was the Abraham family's Devil's Oil Painting?",
+    "a": "Grade 1",
+    "verified": true
+  },
+  {
+    "q": "Which potion did Klein consume to advance from Sequence 9?",
+    "a": "Clown",
+    "verified": true
+  },
+  {
+    "q": "Which Sequence 4 was revealed to belong to the Devil Pathway?",
+    "a": "Demon",
+    "verified": true
+  },
+  {
+    "q": "Which Sequence 5 did Leonard become?",
+    "a": "Spirit Warlock",
+    "verified": true
+  },
+  {
+    "q": "Which pathway can manipulate reality through writing and stories?",
+    "a": "Visionary",
+    "verified": true
+  },
+  {
+    "q": "Whose name did Klein invoke to summon lightning against Kotar?",
+    "a": "Lord of Storms",
+    "verified": true,
+    "explanation": "Chapter 1245 | THE FOG PARTS. Klein used thc Lord of Storms' name to summon powerful lightning during the fight.",
+    "chapter": "Chapter 1245"
+  },
+  {
+    "q": "Which pathway has the Sequence 9 title Apprentice?",
+    "a": "Door Pathway",
+    "verified": true,
+    "explanation": "THE FOG PARTS. Apprentice is the Sequence 9 title of the Door Pathway."
+  },
+  {
+    "q": "Which pathway is most associated with prophecy and predicting possibilities?",
+    "a": "White Tower",
+    "verified": true,
+    "wrong_answers": [
+      "Wheel of Fortune"
+    ],
+    "mistakes": 1,
+    "explanation": "THE FOG THICKENS. The | Wiki (Post-Apocalyptic Scripture): ...to its final days, crimson shall rain from the heavens. speaker: Post-Apocalyptic Scripture showing Lumian Lee its prophecy. source: Post-Apocalyptic Scripture is a Grade 0 Sealed Artifact with abilities equivalent..."
+  },
+  {
+    "q": "What nickname did Klein's Dwayne Dantes persona gain during his gambling?",
+    "a": "Gambling God Dwayne",
+    "verified": true,
+    "explanation": "Chapter 997 | THE FOG PARTS. His remarkable gambling performance earned Dwayne the nickname Gambling God.",
+    "chapter": "Chapter 997"
+  },
+  {
+    "q": "Which secret organization controlled the underground fighting arena involving Maric?",
+    "a": "Rose School of Thought",
+    "verified": true,
+    "wrong_answers": [
+      "Aurora Order"
+    ],
+    "mistakes": 1,
+    "explanation": "Chapter 106 | THE FOG THICKENS. The | Wiki (Maric): ...erlock Moriarty source : Maric is a Beyonder of the Pathway Chained pathway: 1 and was a former member of the Rose School of Thought. Because of the conflict in philosophy, he escaped from the Rose School of Though...",
+    "chapter": "Chapter 106"
+  },
+  {
+    "q": "What did Klein find especially dangerous about the Sea of Ruins?",
+    "a": "Spirit Body Threads",
+    "verified": true,
+    "wrong_answers": [
+      "Time loops"
+    ],
+    "mistakes": 1,
+    "explanation": "Chapter 665 | THE FOG THICKENS. The | Wiki (Sea of Ruins): ...attlefield of the gods Far East of the Sonia Sea novel: c Mentioned Language Sea of Ruins Fèixū zhī hǎi 废墟之海 is a dangerous area of water that has no specific name on the easternmost front of the Sonia Sea. No one...",
+    "chapter": "Chapter 665"
+  },
+  {
+    "q": "What is the Sequence 0 name of the Error Pathway?",
+    "a": "Error",
+    "verified": true,
+    "explanation": "THE FOG PARTS. Error is the Sequence 0 of the Error Pathway."
+  },
+  {
+    "q": "What was 0-08's common name?",
+    "a": "The Quill of Alzuhod",
+    "verified": true,
+    "explanation": "Chapter 134 | THE FOG PARTS. 0-08 was known as the Quill of Alzuhod.",
+    "chapter": "Chapter 134"
+  },
+  {
+    "q": "Who gave Klein a fortune reading when he visited the Divination Club?",
+    "a": "Glacis",
+    "verified": true,
+    "explanation": "Chapter 37 | THE FOG PARTS. Glacis was thc first fortune-teller Klein encountered at thc Divination Club.",
+    "chapter": "Chapter 37"
+  },
+  {
+    "q": "Which Lord of Mysteries pathway was used in an example of switching to Error and back again?",
+    "a": "Fool",
+    "verified": true,
+    "explanation": "THE FOG PARTS. Thc example gives a chain moving between Fool and Error at different Sequences."
   }
 ]

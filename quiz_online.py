@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,7 +34,9 @@ _Q_STOPWORDS = {
     "this", "these", "those", "following", "not", "never", "except", "incorrect",
     "false", "wrong", "least", "name", "called", "known", "associated", "strongly",
     "ability", "abilities", "owner", "often", "mainly", "belong", "belongs",
-    "move", "moved", "after", "before", "did", "use", "used", "could",
+    "move", "moved", "after", "before", "use", "used", "could", "would",
+    "allow", "allows", "allowed", "him", "she", "he", "it", "its", "them",
+    "pathway", "pathways",
 }
 
 
@@ -54,14 +57,17 @@ def is_negated_question(question: str) -> bool:
     return bool(_NEGATE_RE.search(cleaned))
 
 
-def _api_get(base_url: str, params: Dict[str, Any], timeout: float = 6.5) -> Dict[str, Any]:
+def _api_get(base_url: str, params: Dict[str, Any], timeout: float = 6.5, retries: int = 1) -> Dict[str, Any]:
     url = base_url + "?" + urllib.parse.urlencode({**params, "format": "json"})
     req = urllib.request.Request(url, headers={"User-Agent": "LOTMQuizHelper/1.0 (Python urllib)"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception:
-        return {}
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:
+            if attempt < retries:
+                time.sleep(0.4)
+    return {}
 
 
 def _clean_wikitext(raw: str) -> str:
@@ -105,8 +111,9 @@ def _wiki_search(base_url: str, srsearch: str, limit: int = 4, timeout: float = 
             return list(_SEARCH_CACHE[key])
     j = _api_get(base_url, {"action": "query", "list": "search", "srsearch": srsearch, "srlimit": limit}, timeout=timeout)
     titles = [str(it["title"]) for it in j.get("query", {}).get("search", []) if it.get("title")]
-    with _CACHE_LOCK:
-        _SEARCH_CACHE[key] = list(titles)
+    if j:
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[key] = list(titles)
     return titles
 
 
@@ -193,6 +200,9 @@ def _fetch_wiki_pages(base_url: str, titles: List[str], timeout: float = 6.5) ->
 
 def _extract_queries(question: str) -> Tuple[str, List[str], List[str], List[str]]:
     """Return (search_query, exact_phrases_low, q_words_low, pathway_ability_titles)."""
+    question = re.sub(r"^\s*QUESTION\s+[A-Za-z0-9\s]{1,12}?\s+OF\s+[A-Za-z0-9]{1,4}\b[:.\-\s]*", "", question or "", flags=re.IGNORECASE)
+    question = re.sub(r"\s*\bChapter\s*\d+\b\.?\s*", " ", question, flags=re.IGNORECASE)
+    question = " ".join(question.split()).strip()
     # Exact quoted spans or 2-4 capitalized proper-noun spans (excluding leading Wh-word if lowercase stopword)
     phrases: List[str] = []
     for m in re.findall(r'"([^"]{3,60})"|\u201c([^\u201d]{3,60})\u201d', question or ""):
@@ -204,8 +214,9 @@ def _extract_queries(question: str) -> Tuple[str, List[str], List[str], List[str
         if len(ph) >= 5 and ph not in phrases and not ph.startswith(("which ", "what ", "who ", "where ")):
             phrases.append(ph)
 
-    # Keywords for MediaWiki search
-    raw_toks = re.findall(r"[A-Za-z0-9'-]+", question or "")
+    # Keywords for MediaWiki search (strip possessive 's so e.g. "Ludwig's" -> "Ludwig")
+    q_for_toks = re.sub(r"['\u2019]s\b", "", question or "")
+    raw_toks = re.findall(r"[A-Za-z0-9'-]+", q_for_toks)
     caps = [t for t in raw_toks[1:] if t[0].isupper() and t.lower() not in _Q_STOPWORDS]
     rest = [t for t in raw_toks if t.lower() not in _Q_STOPWORDS and len(t) >= 2 and t not in caps]
     sq_toks = (caps + rest)[:5]
@@ -311,7 +322,8 @@ def _score_evidence_pages(
                 ol = (opt or "").strip().lower()
                 if not ol:
                     continue
-                ow = [w for w in norm_text(ol).split() if len(w) >= 3]
+                ow_raw = [w for w in norm_text(ol).split() if len(w) >= 3]
+                ow = [w for w in ow_raw if w not in _Q_STOPWORDS] or ow_raw
                 pat = rf"\b{re.escape(ol)}\b" if len(ol) <= 5 else re.escape(ol)
                 matches = list(re.finditer(pat, sec_low))[:8]
                 if matches:
@@ -462,6 +474,16 @@ def seek_online_answer(
             hint_pages = f_hint.result(timeout=timeout) if f_hint is not None else {}
             opt_pages = f_optp.result(timeout=timeout)
 
+        # Retry with shorter 2-term search if long phrase query returned 0 hits
+        if not srch_titles:
+            sq_parts = srsearch.split()
+            if len(sq_parts) >= 3:
+                srch_titles = (
+                    _wiki_search(LOTM_WIKI_API, " ".join(sq_parts[:2]), 4, per_req_t)
+                    or _wiki_search(LOTM_WIKI_API, f"{sq_parts[0]} {sq_parts[-1]}", 4, per_req_t)
+                    or _wiki_search(LOTM_WIKI_API, sq_parts[0], 4, per_req_t)
+                )
+
         # Fetch top 3 search result pages (avoid re-fetching already fetched titles)
         already = {t.lower() for t in hint_pages} | {v[0].lower() for v in hint_pages.values()}
         need_srch = [t for t in srch_titles[:3] if t.lower() not in already]
@@ -537,3 +559,67 @@ def seek_online_answer(
         snippet=snips[best_idx],
         negated=negated,
     )
+
+
+def explain_online_answer(question: str, correct_answer: str, timeout: float = 4.5) -> str:
+    """Retrieve a concise LOTM Wiki excerpt explaining why `correct_answer` is right."""
+    ans = (correct_answer or "").strip()
+    if not question or not ans:
+        return ""
+    try:
+        srsearch, phrases, q_words, hint_titles = _extract_queries(question)
+        per_req_t = max(2.0, min(5.0, timeout))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            f_srch = ex.submit(_wiki_search, LOTM_WIKI_API, srsearch, 2, per_req_t) if srsearch else None
+            f_optp = ex.submit(_fetch_wiki_pages, LOTM_WIKI_API, [ans], per_req_t)
+            f_hint = ex.submit(_fetch_wiki_pages, LOTM_WIKI_API, hint_titles[:1], per_req_t) if hint_titles else None
+
+            srch_titles = f_srch.result(timeout=timeout) if f_srch is not None else []
+            hint_pages = f_hint.result(timeout=timeout) if f_hint is not None else {}
+            opt_pages = f_optp.result(timeout=timeout)
+
+        already = {t.lower() for t in hint_pages} | {v[0].lower() for v in hint_pages.values()}
+        need_srch = [t for t in srch_titles[:2] if t.lower() not in already]
+        q_pages = dict(hint_pages)
+        if need_srch:
+            q_pages.update(_fetch_wiki_pages(LOTM_WIKI_API, need_srch, per_req_t))
+
+        scores, titles, snips, excerpts = _score_evidence_pages(question, [ans], phrases, q_words, q_pages, opt_pages)
+        title = titles[0] if titles else ""
+        snip = snips[0] if snips else ""
+        if not snip and excerpts:
+            raw_ex = excerpts[0]
+            if raw_ex.startswith("[") and "] " in raw_ex:
+                title, snip = raw_ex[1:].split("] ", 1)
+            else:
+                snip = raw_ex
+        if not snip:
+            kws = sorted(
+                {w for w in (q_words + norm_text(ans).split()) if len(w) >= 4 and w not in _Q_STOPWORDS},
+                key=len,
+                reverse=True,
+            )
+            for rtitle, body in list(q_pages.values()) + list(opt_pages.values()):
+                bl = body.lower()
+                for kw in kws[:5]:
+                    pos = bl.find(kw)
+                    if pos >= 0:
+                        title = rtitle
+                        snip = _make_excerpt(body, pos, span=115)
+                        break
+                if snip:
+                    break
+        if not snip:
+            # Fallback: try direct Wikipedia extract on answer if LOTM Wiki had no snippet
+            wp_pages = _fetch_wiki_pages(WIKIPEDIA_API, [ans], per_req_t)
+            if ans.lower() in wp_pages:
+                wt, wb = wp_pages[ans.lower()]
+                return f"Wikipedia ({wt}): {wb[:200].strip()}"
+            return ""
+        clean_snip = re.sub(r"[*#;]+", " ", snip)
+        clean_snip = re.sub(r"\s+", " ", clean_snip).strip()
+        if len(clean_snip) > 220:
+            clean_snip = clean_snip[:217].rstrip() + "..."
+        return f"Wiki ({title}): {clean_snip}" if title else clean_snip
+    except Exception:
+        return ""

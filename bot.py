@@ -316,17 +316,26 @@ def cmd_quiz(args):
     tune_windows()
     cfg = load_cfg(args.config or os.path.join(HERE, "config.json"))
     adb = Adb(args.serial, args.touch, cfg["move_interval"])
+    watch_only = bool(getattr(args, "watch", False))
     quiz = QuizSession(
         online=bool(cfg.get("quiz_online", True)),
         online_mode=str(cfg.get("quiz_online_mode", "auto")),
         api_key=str(cfg.get("quiz_api_key", "")),
+        watch_only=watch_only,
     )
     hook = Hook(WORK, args.config or os.path.join(HERE, "config.json"))
     seen_quiz = False
     non_quiz_streak = 0
     wait_start = time.time()
     warned_wait = False
-    print(f"[{time.strftime('%H:%M:%S')}] Quiz solver ready ({len(quiz.db)} entries in quiz_db.json). Scanning {args.serial or 'default device'}...")
+    if watch_only:
+        print(
+            f"[{time.strftime('%H:%M:%S')}] [QUIZ WATCH] Passive mistake-recorder ready "
+            f"(mistakes={len(quiz.mistakes)}, db={len(quiz.db)}). Play the quiz normally — "
+            f"mistakes & answers behind them are recorded automatically!"
+        )
+    else:
+        print(f"[{time.strftime('%H:%M:%S')}] Quiz solver ready ({len(quiz.db)} entries in quiz_db.json, mistakes={len(quiz.mistakes)}). Scanning {args.serial or 'default device'}...")
     try:
         while True:
             if hook.stop_requested():
@@ -344,21 +353,27 @@ def cmd_quiz(args):
                 quiz.step(adb, img, now, cys=cys)
             elif seen_quiz:
                 non_quiz_streak += 1
-                if non_quiz_streak >= 4:
+                if non_quiz_streak >= 8:
                     res = quiz.ocr.scan(img)
                     scr_txt = " | ".join(ln["t"] for ln in res.get("lines", []) if ln.get("t"))
                     print(f"[{time.strftime('%H:%M:%S')}] [QUIZ COMPLETE] Screen: {scr_txt or '(no text)'}")
                     out_fn = os.path.join(WORK, "quiz_done_last.png")
                     cv2.imwrite(out_fn, img)
                     print(f"[{time.strftime('%H:%M:%S')}] Saved summary screenshot: {out_fn}")
-                    break
+                    if watch_only:
+                        seen_quiz = False
+                        non_quiz_streak = 0
+                        print(f"[{time.strftime('%H:%M:%S')}] [QUIZ WATCH] Waiting for next quiz pack...")
+                    else:
+                        break
             else:
-                if not warned_wait and now - wait_start > 15.0:
-                    print(f"[{time.strftime('%H:%M:%S')}] Waiting for RANDOM DIVINATION quiz screen...")
-                    warned_wait = True
-                if now - wait_start > 20.0:
-                    print(f"[{time.strftime('%H:%M:%S')}] No quiz screen detected within 20s; exiting.")
-                    break
+                if not watch_only:
+                    if not warned_wait and now - wait_start > 15.0:
+                        print(f"[{time.strftime('%H:%M:%S')}] Waiting for RANDOM DIVINATION quiz screen...")
+                        warned_wait = True
+                    if now - wait_start > 20.0:
+                        print(f"[{time.strftime('%H:%M:%S')}] No quiz screen detected within 20s; exiting.")
+                        break
             time.sleep(0.35)
     except KeyboardInterrupt:
         pass
@@ -368,7 +383,11 @@ def cmd_quiz(args):
             adb.release()
         except BaseException:
             pass
-        print(f"[{time.strftime('%H:%M:%S')}] Quiz finished: answered={quiz.answered}, correct={quiz.correct}, newly_learned={quiz.learned_count}, db_total={len(quiz.db)}")
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Quiz finished: answered={quiz.answered}, "
+            f"correct={quiz.correct}, newly_learned={quiz.learned_count}, "
+            f"mistakes_recorded={quiz.mistakes_recorded}, mastered={quiz.mastered_count}, db_total={len(quiz.db)}"
+        )
 
 
 class Stat:
@@ -777,6 +796,7 @@ if __name__ == "__main__":
     ap.add_argument("--workdir", help="separate folder for debug/unknown/snap images")
     ap.add_argument("--name", help="label placed before each log line")
     ap.add_argument("--threads", type=int, help="OpenCV thread count (multi-window: 1)")
+    ap.add_argument("--watch", action="store_true", help="watch quiz passively and record mistakes without tapping")
     a = ap.parse_args()
     setup_instance(a)
     {"run": cmd_run, "calibrate": cmd_calibrate, "analyze": cmd_analyze, "snap": cmd_snap, "quiz": cmd_quiz}[a.cmd](a)

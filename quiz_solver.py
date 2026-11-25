@@ -18,16 +18,38 @@ import cv2
 import numpy as np
 
 from lotm_lore import norm_text, score_canon_options
-from quiz_online import is_negated_question, seek_online_answer
+from quiz_online import explain_online_answer, is_negated_question, seek_online_answer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_QUIZ_DB = os.path.join(HERE, "quiz_db.json")
+DEFAULT_QUIZ_MISTAKES = os.path.join(HERE, "quiz_mistakes.json")
 
 _SEQ_RE = re.compile(r"\b(?:sequence|seq\.?)\s*([0-9])\b", re.IGNORECASE)
+_QUESTION_HDR_RE = re.compile(
+    r"^.{0,32}?\bQUESTION\b[^?]{0,18}?\bOF\s+[A-Za-z0-9]{1,4}\b[:.\-\s]*",
+    re.IGNORECASE,
+)
+_LEADING_NOISE_RE = re.compile(r"^[\s0oO°•·.+*—–\-~◡◠◆◇□■|]+(?=[A-Z])")
+_NEW_BADGE_PREFIX_RE = re.compile(r"^\s*(?:[+*✦✧]\s*)?\bNEW\b[:.\-\s]*", re.IGNORECASE)
+_CHAPTER_TAG_RE = re.compile(r"\s*\bChapter\s*\d+\b\.?\s*", re.IGNORECASE)
 _ANSWER_WAS_RE = re.compile(
     r'answer\s+was\s+["\u201c\u201d\'`]?(.+?)["\u201c\u201d\'`]?\.?$',
     re.IGNORECASE,
 )
+
+
+def _extract_chapter_tag(q: str) -> str:
+    m = re.search(r"\bChapter\s*(\d+)\b", q or "", re.IGNORECASE)
+    return f"Chapter {m.group(1)}" if m else ""
+
+
+def _clean_question_text(q: str) -> str:
+    txt = _QUESTION_HDR_RE.sub("", q or "")
+    txt = _NEW_BADGE_PREFIX_RE.sub("", txt)
+    txt = _CHAPTER_TAG_RE.sub(" ", txt)
+    txt = _LEADING_NOISE_RE.sub("", txt)
+    txt = _NEW_BADGE_PREFIX_RE.sub("", txt)
+    return " ".join(txt.split()).strip()
 
 _PS_OCR_JSON = r"""
 $ErrorActionPreference = 'Stop'
@@ -208,6 +230,8 @@ class QuizState:
     bottom_btn: Optional[Tuple[float, float]] = None
     bottom_text: str = ""
     is_revealed: bool = False
+    chapter: str = ""
+    reveal_explanation: str = ""
 
 
 def is_quiz_screen(bgr: np.ndarray) -> Tuple[bool, List[float]]:
@@ -225,7 +249,7 @@ def is_quiz_screen(bgr: np.ndarray) -> Tuple[bool, List[float]]:
     x0 = int(0.045 * w)
     x1 = int(0.185 * w)
     y0 = int(0.22 * h)
-    y1 = int(0.76 * h)
+    y1 = int(0.95 * h)
     roi = gray[y0:y1, x0:x1]
     edges = cv2.Canny(roi, 25, 80)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
@@ -293,10 +317,12 @@ def is_quiz_screen(bgr: np.ndarray) -> Tuple[bool, List[float]]:
         if offsets == [0, 1, 3]:
             base = float(np.mean([cys[0], cys[1] - step, cys[2] - 3 * step]))
             return True, [base + k * step for k in range(4)]
-    # Check whether missing one is top (k=0) or bottom (k=3)
-    if cys[0] > 0.37 * h and (cys[0] - step) >= 0.24 * h:
+    # Check whether missing one is top (k=0) or bottom (k=3); never hallucinate above cys[0] when <= 0.62*h
+    if cys[2] + step <= 0.94 * h:
+        return True, [cys[0], cys[1], cys[2], cys[2] + step]
+    if cys[0] > 0.62 * h and (cys[0] - step) >= 0.35 * h:
         return True, [cys[0] - step, cys[0], cys[1], cys[2]]
-    return True, [cys[0], cys[1], cys[2], cys[2] + step]
+    return True, [cys[0], cys[1], cys[2], min(0.94 * h, cys[2] + step)]
 
 
 def _join_words_ordered(words: List[Dict[str, Any]], row_tol: float) -> str:
@@ -346,13 +372,23 @@ def parse_quiz_state(bgr: np.ndarray, cys: List[float], ocr: QuizOcr) -> QuizSta
     lines = res.get("lines", [])
     row_tol = max(10.0, 0.018 * h)
 
-    # 1. Question text
+    # 1. Question text: strictly below progress diamonds / QUESTION ... OF X header, excluding + NEW badge
+    q_top = 0.125 * h
+    for ln in lines:
+        ym = (ln["y0"] + ln["y1"]) * 0.5
+        if 0.08 * h <= ym <= cys[0] - 0.10 * h and re.search(r"\bQUESTION\b.*\bOF\b", str(ln.get("t", "")), re.IGNORECASE):
+            q_top = max(q_top, float(ln["y1"]) + 0.014 * h)
+            break
+
     q_words = [
         wd for wd in words
-        if (0.095 * h <= (wd["y0"] + wd["y1"]) * 0.5 <= cys[0] - 0.052 * h)
+        if (q_top <= (wd["y0"] + wd["y1"]) * 0.5 <= cys[0] - 0.052 * h)
         and (0.04 * w <= (wd["x0"] + wd["x1"]) * 0.5 <= 0.96 * w)
+        and not ((wd["x0"] + wd["x1"]) * 0.5 >= 0.76 * w and (wd["y0"] + wd["y1"]) * 0.5 <= 0.22 * h)
     ]
-    question = _join_words_ordered(q_words, row_tol)
+    raw_q = _join_words_ordered(q_words, row_tol)
+    chapter = _extract_chapter_tag(raw_q)
+    question = _clean_question_text(raw_q)
 
     # 2. Four option texts (excluding diamond badges < 0.17*W and right icons > 0.84*W)
     options: List[str] = []
@@ -428,6 +464,7 @@ def parse_quiz_state(bgr: np.ndarray, cys: List[float], ocr: QuizOcr) -> QuizSta
             reveal_answer = ans
             break
 
+    reveal_explanation = " ".join(str(ln["t"]).strip() for ln in mid_lines if str(ln["t"]).strip())
     is_revealed = (bottom_btn is not None) or (green_idx is not None) or (red_idx is not None) or bool(reveal_answer)
     return QuizState(
         question=question,
@@ -439,6 +476,8 @@ def parse_quiz_state(bgr: np.ndarray, cys: List[float], ocr: QuizOcr) -> QuizSta
         bottom_btn=bottom_btn,
         bottom_text=bottom_text,
         is_revealed=is_revealed,
+        chapter=chapter,
+        reveal_explanation=reveal_explanation,
     )
 
 
@@ -454,10 +493,38 @@ def load_quiz_db(path: str = DEFAULT_QUIZ_DB) -> List[Dict[str, Any]]:
                 row: Dict[str, Any] = {"q": str(item["q"]).strip(), "a": str(item["a"]).strip()}
                 if item.get("verified"):
                     row["verified"] = True
+                if isinstance(item.get("wrong_answers"), list) and item["wrong_answers"]:
+                    row["wrong_answers"] = [str(x).strip() for x in item["wrong_answers"] if str(x).strip()]
+                if item.get("explanation"):
+                    row["explanation"] = str(item["explanation"]).strip()
+                if item.get("chapter"):
+                    row["chapter"] = str(item["chapter"]).strip()
+                if item.get("mistakes"):
+                    row["mistakes"] = int(item["mistakes"])
                 out.append(row)
         return out
     except Exception:
         return []
+
+
+def _atomic_save_json(data: Any, path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _append_unique_wrong(target: List[str], wrong_answer: str, correct_answer: str) -> bool:
+    w_clean = " ".join((wrong_answer or "").split()).strip()
+    if not w_clean:
+        return False
+    if correct_answer and norm_text(w_clean) == norm_text(correct_answer):
+        return False
+    if any(norm_text(x) == norm_text(w_clean) for x in target):
+        return False
+    target.append(w_clean)
+    return True
 
 
 def upsert_quiz_db(
@@ -466,40 +533,161 @@ def upsert_quiz_db(
     db: List[Dict[str, Any]],
     path: str = DEFAULT_QUIZ_DB,
     verified: bool = False,
+    wrong_answer: str = "",
+    explanation: str = "",
+    chapter: str = "",
+    is_mistake: bool = False,
 ) -> bool:
     """Insert or refine canonical Q&A atomically in quiz_db.json. Returns True if newly added."""
-    q_clean = " ".join((question or "").split()).strip()
+    q_clean = _clean_question_text(question)
     a_clean = " ".join((answer or "").split()).strip()
-    if not q_clean or not a_clean:
+    if not q_clean or not a_clean or len(q_clean) < 16 or len(q_clean.split()) < 3:
         return False
     qk = norm_text(q_clean)
     if not qk:
         return False
+    expl_clean = " ".join((explanation or "").split()).strip()
+    ch_clean = (chapter or "").strip() or _extract_chapter_tag(question)
+
     for row in db:
         if norm_text(row.get("q", "")) == qk:
-            same_a = norm_text(row.get("a", "")) == norm_text(a_clean)
-            was_ver = bool(row.get("verified"))
-            if same_a and (not verified or was_ver):
-                return False
-            row["a"] = a_clean
-            if verified:
+            changed = False
+            if norm_text(row.get("a", "")) != norm_text(a_clean):
+                row["a"] = a_clean
+                changed = True
+            if verified and not row.get("verified"):
                 row["verified"] = True
-            _atomic_save_db(db, path)
+                changed = True
+            wrongs = list(row.get("wrong_answers", []))
+            if _append_unique_wrong(wrongs, wrong_answer, a_clean):
+                row["wrong_answers"] = wrongs
+                changed = True
+            if is_mistake:
+                row["mistakes"] = int(row.get("mistakes", 0)) + 1
+                changed = True
+            if expl_clean and (not row.get("explanation") or len(expl_clean) > len(str(row.get("explanation", "")))):
+                row["explanation"] = expl_clean
+                changed = True
+            if ch_clean and not row.get("chapter"):
+                row["chapter"] = ch_clean
+                changed = True
+            if changed:
+                _atomic_save_json(db, path)
             return False
+
     entry: Dict[str, Any] = {"q": q_clean, "a": a_clean}
     if verified:
         entry["verified"] = True
+    wrongs_new: List[str] = []
+    if _append_unique_wrong(wrongs_new, wrong_answer, a_clean):
+        entry["wrong_answers"] = wrongs_new
+    if is_mistake:
+        entry["mistakes"] = 1
+    if expl_clean:
+        entry["explanation"] = expl_clean
+    if ch_clean:
+        entry["chapter"] = ch_clean
     db.append(entry)
-    _atomic_save_db(db, path)
+    _atomic_save_json(db, path)
     return True
 
 
-def _atomic_save_db(db: List[Dict[str, Any]], path: str) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+def load_quiz_mistakes(path: str = DEFAULT_QUIZ_MISTAKES) -> List[Dict[str, Any]]:
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        return [dict(item) for item in data if isinstance(item, dict) and item.get("q") and item.get("correct_answer")]
+    except Exception:
+        return []
+
+
+def record_quiz_mistake(
+    question: str,
+    wrong_answer: str,
+    correct_answer: str,
+    explanation: str = "",
+    chapter: str = "",
+    options: Optional[List[str]] = None,
+    by: str = "bot",
+    mistakes: Optional[List[Dict[str, Any]]] = None,
+    path: str = DEFAULT_QUIZ_MISTAKES,
+) -> Optional[Dict[str, Any]]:
+    """Record or update a quiz mistake + true answer + explanation behind it atomically."""
+    q_clean = _clean_question_text(question)
+    a_clean = " ".join((correct_answer or "").split()).strip()
+    if not q_clean or not a_clean or len(q_clean) < 16 or len(q_clean.split()) < 3:
+        return None
+    qk = norm_text(q_clean)
+    if not qk:
+        return None
+
+    m_list = mistakes if mistakes is not None else load_quiz_mistakes(path)
+    expl_clean = " ".join((explanation or "").split()).strip()
+    ch_clean = (chapter or "").strip() or _extract_chapter_tag(question)
+    opts_clean = [str(o).strip() for o in (options or []) if str(o).strip()]
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    w_clean = " ".join((wrong_answer or "").split()).strip()
+
+    for rec in m_list:
+        if norm_text(rec.get("q", "")) == qk:
+            rec["correct_answer"] = a_clean
+            wrongs = list(rec.get("wrong_answers", []))
+            _append_unique_wrong(wrongs, w_clean, a_clean)
+            if wrongs:
+                rec["wrong_answers"] = wrongs
+            if expl_clean and (not rec.get("explanation") or len(expl_clean) >= len(str(rec.get("explanation", "")))):
+                rec["explanation"] = expl_clean
+            if ch_clean:
+                rec["chapter"] = ch_clean
+            if opts_clean:
+                rec["options"] = opts_clean
+            rec["by"] = by
+            rec["fail_count"] = int(rec.get("fail_count", 0)) + 1
+            rec["mastered"] = False
+            rec["last_failed_at"] = now_str
+            _atomic_save_json(m_list, path)
+            return rec
+
+    rec = {
+        "q": q_clean,
+        "chapter": ch_clean,
+        "correct_answer": a_clean,
+        "wrong_answers": [w_clean] if (w_clean and norm_text(w_clean) != norm_text(a_clean)) else [],
+        "options": opts_clean,
+        "explanation": expl_clean,
+        "by": by,
+        "fail_count": 1,
+        "mastered": False,
+        "last_failed_at": now_str,
+    }
+    m_list.append(rec)
+    _atomic_save_json(m_list, path)
+    return rec
+
+
+def mark_mistake_mastered(
+    question: str,
+    mistakes: List[Dict[str, Any]],
+    path: str = DEFAULT_QUIZ_MISTAKES,
+) -> bool:
+    """Mark a previously missed question as mastered once answered correctly."""
+    q_clean = _clean_question_text(question)
+    qk = norm_text(q_clean)
+    if not qk or not mistakes:
+        return False
+    for rec in mistakes:
+        if norm_text(rec.get("q", "")) == qk:
+            if rec.get("mastered"):
+                return False
+            rec["mastered"] = True
+            rec["mastered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            _atomic_save_json(mistakes, path)
+            return True
+    return False
 
 
 def _match_str(a: str, b: str) -> float:
@@ -520,6 +708,14 @@ def _match_str(a: str, b: str) -> float:
     return 0.55 * f1 + 0.45 * seq
 
 
+def _options_match(opts_a: List[str], opts_b: List[str]) -> bool:
+    a_clean = [o for o in opts_a if norm_text(o)]
+    b_clean = [o for o in opts_b if norm_text(o)]
+    if len(a_clean) < 2 or len(b_clean) < 2:
+        return False
+    return sum(1 for oa in a_clean if any(_match_str(oa, ob) >= 0.75 for ob in b_clean)) >= 2
+
+
 def pick_best_option_detailed(
     question: str,
     options: List[str],
@@ -528,7 +724,7 @@ def pick_best_option_detailed(
     online_mode: str = "auto",
     api_key: str = "",
 ) -> Tuple[int, float, str, str]:
-    """Choose best option [0..3] via Verified DB -> Local DB+Canon -> Live Online Wiki/RAG -> Fallback.
+    """Choose best option [0..3] via Verified DB / Mistake Recall -> Local DB+Canon -> Live Online Wiki/RAG -> Fallback.
 
     Returns (best_idx, confidence, source, clarify_note).
     """
@@ -542,35 +738,70 @@ def pick_best_option_detailed(
     m_qseq = _SEQ_RE.search(qn)
     q_seq = m_qseq.group(1) if m_qseq else None
 
-    # --- Layer 0: Verified Fast Path (0ms, no network) ---
-    if not negated:
-        best_v_idx = -1
-        best_v_score = 0.0
-        for entry in db:
-            if not entry.get("verified"):
-                continue
-            eq, ea = entry.get("q", ""), entry.get("a", "")
-            eqn = norm_text(eq)
-            if not eqn:
-                continue
-            m_eseq = _SEQ_RE.search(eqn)
-            e_seq = m_eseq.group(1) if m_eseq else None
-            if q_seq is not None and e_seq is not None and q_seq != e_seq:
-                continue
-            etoks = set(eqn.split())
-            tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
-            q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.98 if qn == eqn else 0.0)
-            if q_sim < 0.80:
-                continue
-            for i in valid_idxs:
-                o_sim = _match_str(options[i], ea)
-                if o_sim >= 0.70:
-                    comb = 0.45 * q_sim + 0.55 * o_sim
-                    if comb > best_v_score:
-                        best_v_score = comb
-                        best_v_idx = i
-        if best_v_idx >= 0 and online_mode != "always":
-            return best_v_idx, min(1.0, best_v_score), "db_verified", ""
+    # --- Wrong-Answer Blacklist (never repeat recorded mistakes for matching questions) ---
+    blocked_wrong = set()
+    for entry in db:
+        wrongs = entry.get("wrong_answers", [])
+        if not wrongs:
+            continue
+        eqn = norm_text(entry.get("q", ""))
+        if not eqn:
+            continue
+        m_eseq = _SEQ_RE.search(eqn)
+        e_seq = m_eseq.group(1) if m_eseq else None
+        if q_seq is not None and e_seq is not None and q_seq != e_seq:
+            continue
+        etoks = set(eqn.split())
+        tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
+        sub_sc = 0.90 if (len(q_toks & etoks) >= 4 and min(len(qn), len(eqn)) >= 20 and (qn in eqn or eqn in qn)) else 0.0
+        q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.98 if qn == eqn else sub_sc)
+        if q_sim < 0.72:
+            continue
+        for i in valid_idxs:
+            if any(_match_str(options[i], w_ans) >= 0.80 for w_ans in wrongs):
+                blocked_wrong.add(i)
+    allowed_idxs = [i for i in valid_idxs if i not in blocked_wrong] or valid_idxs
+
+    # --- Layer 0: Verified Fast Path & Past Mistake Recall (0ms, handles both normal & negated) ---
+    best_v_idx = -1
+    best_v_score = 0.0
+    best_v_entry: Optional[Dict[str, Any]] = None
+    for entry in db:
+        if not entry.get("verified"):
+            continue
+        eq, ea = entry.get("q", ""), entry.get("a", "")
+        eqn = norm_text(eq)
+        if not eqn:
+            continue
+        m_eseq = _SEQ_RE.search(eqn)
+        e_seq = m_eseq.group(1) if m_eseq else None
+        if q_seq is not None and e_seq is not None and q_seq != e_seq:
+            continue
+        etoks = set(eqn.split())
+        tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
+        sub_sc = 0.90 if (len(q_toks & etoks) >= 4 and min(len(qn), len(eqn)) >= 20 and (qn in eqn or eqn in qn)) else 0.0
+        q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.98 if qn == eqn else sub_sc)
+        if q_sim < 0.78:
+            continue
+        for i in allowed_idxs:
+            o_sim = _match_str(options[i], ea)
+            if o_sim >= 0.70:
+                comb = 0.45 * q_sim + 0.55 * o_sim
+                if comb > best_v_score:
+                    best_v_score = comb
+                    best_v_idx = i
+                    best_v_entry = entry
+    if best_v_idx >= 0 and online_mode != "always":
+        assert best_v_entry is not None
+        wrongs = [str(x) for x in best_v_entry.get("wrong_answers", []) if x]
+        expl = str(best_v_entry.get("explanation", "") or "").strip()
+        has_mistake = bool(best_v_entry.get("mistakes")) or bool(wrongs)
+        if has_mistake:
+            avoid_s = f' (avoided: {", ".join(wrongs)})' if wrongs else ""
+            clarify = f'Learned from past mistake{avoid_s} -> "{options[best_v_idx]}"' + (f" | Behind it: {expl}" if expl else "")
+            return best_v_idx, min(1.0, best_v_score), "db_mistake_recall", clarify
+        clarify = f"Verified memory | Behind it: {expl}" if expl else ""
+        return best_v_idx, min(1.0, best_v_score), "db_verified", clarify
 
     # --- Layer 1 & 2: Local seed DB + Full-Novel Canon Matrix ---
     db_opt_scores = [0.0] * len(options)
@@ -585,10 +816,11 @@ def pick_best_option_detailed(
             continue
         etoks = set(eqn.split())
         tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
-        q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.95 if qn == eqn else 0.0)
+        sub_sc = 0.88 if (len(q_toks & etoks) >= 4 and min(len(qn), len(eqn)) >= 20 and (qn in eqn or eqn in qn)) else 0.0
+        q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.95 if qn == eqn else sub_sc)
         if q_sim < 0.68:
             continue
-        for i in valid_idxs:
+        for i in allowed_idxs:
             o_sim = _match_str(options[i], ea)
             if o_sim >= 0.62:
                 comb = 0.45 * q_sim + 0.55 * o_sim
@@ -600,15 +832,15 @@ def pick_best_option_detailed(
     local_scores = [max(db_opt_scores[i], canon_opt_scores[i]) for i in range(len(options))]
 
     if negated and sum(1 for i in valid_idxs if local_scores[i] >= 0.45) >= 2:
-        local_idx = min(valid_idxs, key=lambda i: local_scores[i])
+        local_idx = min(allowed_idxs, key=lambda i: local_scores[i])
         top_pos = max(local_scores[i] for i in valid_idxs)
         raw_margin = top_pos - local_scores[local_idx]
         local_conf = min(1.0, max(0.70, 0.55 + 0.35 * (raw_margin / max(0.5, top_pos))))
         local_src = "canon_negated"
     else:
-        local_idx = max(valid_idxs, key=lambda i: local_scores[i])
+        local_idx = max(allowed_idxs, key=lambda i: local_scores[i])
         raw_top1 = local_scores[local_idx]
-        raw_sorted = sorted([local_scores[i] for i in valid_idxs], reverse=True)
+        raw_sorted = sorted([local_scores[i] for i in allowed_idxs], reverse=True)
         raw_top2 = raw_sorted[1] if len(raw_sorted) > 1 else 0.0
         raw_margin = max(0.0, raw_top1 - raw_top2)
         local_conf = min(1.0, max(0.0, raw_top1))
@@ -630,16 +862,25 @@ def pick_best_option_detailed(
     if need_online:
         on_res = seek_online_answer(question, options, api_key=api_key)
         clarify = f"Wiki ({on_res.page_title}): {on_res.snippet}" if (on_res.page_title or on_res.snippet) else ""
+        on_pick = on_res.best_idx
+        if on_pick in blocked_wrong and allowed_idxs:
+            if on_res.source == "wiki_negated":
+                on_pick = min(allowed_idxs, key=lambda i: on_res.scores[i])
+            elif max(on_res.scores[i] for i in allowed_idxs) > 0.0:
+                on_pick = max(allowed_idxs, key=lambda i: on_res.scores[i])
+            else:
+                on_pick = local_idx
+
         if on_res.source == "llm_rag":
-            return on_res.best_idx, on_res.confidence, "llm_rag", clarify
+            return on_pick, on_res.confidence, "llm_rag", clarify
         if on_res.source == "wiki_negated":
-            return on_res.best_idx, on_res.confidence, "wiki_negated", clarify
-        if on_res.confidence >= 0.45:
-            if on_res.best_idx == local_idx:
+            return on_pick, on_res.confidence, "wiki_negated", clarify
+        if on_res.confidence >= 0.45 or (local_conf < 0.35 and on_res.confidence >= 0.25 and on_res.source != "online_none"):
+            if on_pick == local_idx:
                 merged_conf = min(1.0, max(on_res.confidence, local_conf, 0.55 * on_res.confidence + 0.45 * local_conf))
-                return on_res.best_idx, merged_conf, f"{local_src}+{on_res.source}" if local_conf >= 0.50 else on_res.source, clarify
+                return on_pick, merged_conf, f"{local_src}+{on_res.source}" if local_conf >= 0.50 else on_res.source, clarify
             if local_conf < 0.78 or on_res.confidence >= local_conf:
-                return on_res.best_idx, on_res.confidence, on_res.source, clarify
+                return on_pick, on_res.confidence, on_res.source, clarify
             return local_idx, local_conf, local_src, clarify
 
     return local_idx, local_conf, local_src, ""
@@ -661,7 +902,7 @@ def pick_best_option(
 
 
 class QuizSession:
-    """Stateful controller for solving Random Divination quizzes and learning every new answer."""
+    """Stateful controller for solving Random Divination quizzes, watching manual runs, and recording mistakes."""
 
     def __init__(
         self,
@@ -670,21 +911,36 @@ class QuizSession:
         online: bool = True,
         online_mode: str = "auto",
         api_key: str = "",
+        watch_only: bool = False,
+        mistakes_path: str = DEFAULT_QUIZ_MISTAKES,
     ) -> None:
         self.db_path = db_path
+        self.mistakes_path = mistakes_path
         self.db = load_quiz_db(db_path)
+        self.mistakes = load_quiz_mistakes(mistakes_path)
         self.ocr = QuizOcr(scale=ocr_scale)
         self.online = online
         self.online_mode = online_mode
         self.api_key = api_key
+        self.watch_only = watch_only
         self.answered = 0
         self.correct = 0
         self.learned_count = 0
+        self.mistakes_recorded = 0
+        self.mastered_count = 0
         self.last_tap_q = ""
         self.last_tap_ts = -99.0
         self.last_learned_q = ""
         self.last_next_ts = -99.0
         self.last_seen_quiz_ts = -99.0
+        self.last_unrevealed_q = ""
+        self.last_unrevealed_opts: List[str] = []
+        self.last_unrevealed_chapter = ""
+        self.last_picked_opt = ""
+        self.last_picked_q = ""
+        self.last_watched_q = ""
+        self.stable_q = ""
+        self.stable_q_hits = 0
 
     def close(self) -> None:
         self.ocr.close()
@@ -699,7 +955,7 @@ class QuizSession:
         return True
 
     def step(self, adb: Any, bgr: np.ndarray, now: float, cys: Optional[List[float]] = None) -> str:
-        """Process one quiz frame: either learn+advance revealed state or pick best option."""
+        """Process one quiz frame: learn/record mistakes on revealed state or pick/watch unrevealed state."""
         self.last_seen_quiz_ts = now
         h, w = bgr.shape[:2]
         if cys is None:
@@ -727,19 +983,105 @@ class QuizSession:
                 elif not canonical_ans:
                     canonical_ans = state.reveal_answer
 
-            qk = norm_text(state.question)
+            # Recover full unclipped question ONLY when reveal options match pre-tap options (zero cross-contamination)
+            save_q = state.question
+            save_ch = state.chapter
+            if self.last_unrevealed_q and _options_match(self.last_unrevealed_opts, state.options):
+                if (
+                    not state.question
+                    or norm_text(state.question) in norm_text(self.last_unrevealed_q)
+                    or _match_str(self.last_unrevealed_q, state.question) >= 0.40
+                    or len(self.last_unrevealed_q) > len(state.question)
+                ):
+                    save_q = self.last_unrevealed_q
+                if not save_ch and self.last_unrevealed_chapter:
+                    save_ch = self.last_unrevealed_chapter
+
+            wrong_opt = ""
+            if state.red_idx is not None and state.options[state.red_idx]:
+                wrong_opt = state.options[state.red_idx]
+            elif (
+                self.last_picked_opt
+                and save_q
+                and norm_text(self.last_picked_q) == norm_text(save_q)
+                and canonical_ans
+                and _match_str(self.last_picked_opt, canonical_ans) < 0.72
+            ):
+                wrong_opt = self.last_picked_opt
+
+            was_wrong = (state.red_idx is not None) or bool(wrong_opt)
+            was_right = (not was_wrong) and (state.green_idx is not None)
+
+            qk = norm_text(save_q)
             if qk and canonical_ans and qk != self.last_learned_q:
                 self.last_learned_q = qk
                 self.answered += 1
-                was_right = (state.red_idx is None and state.green_idx is not None)
-                if was_right:
-                    self.correct += 1
-                added = upsert_quiz_db(state.question, canonical_ans, self.db, self.db_path, verified=True)
+
+                # Build "answer behind it" explanation (chapter citation + game blurb + live Wiki proof on mistake)
+                expl_parts: List[str] = []
+                if save_ch:
+                    expl_parts.append(save_ch)
+                extra_ui = _ANSWER_WAS_RE.sub("", state.reveal_explanation or "")
+                extra_ui = re.sub(r"\b(?:Correct|Incorrect|Wrong|Right|NEXT\s+QUESTION)\b[!.:;\-\s]*", "", extra_ui, flags=re.IGNORECASE).strip()
+                if len(extra_ui) >= 15:
+                    expl_parts.append(extra_ui)
+                if was_wrong and self.online and len(extra_ui) < 30:
+                    wiki_expl = explain_online_answer(save_q, canonical_ans, timeout=4.0)
+                    if wiki_expl:
+                        expl_parts.append(wiki_expl)
+                explanation = " | ".join(p for p in expl_parts if p)
+
+                added = upsert_quiz_db(
+                    save_q,
+                    canonical_ans,
+                    self.db,
+                    self.db_path,
+                    verified=True,
+                    wrong_answer=wrong_opt,
+                    explanation=explanation,
+                    chapter=save_ch,
+                    is_mistake=was_wrong,
+                )
                 if added:
                     self.learned_count += 1
-                tag = "✔" if was_right else "✘->LEARNED"
-                note = "saved verified to quiz_db.json" if added else "marked verified"
-                print(f"[{time.strftime('%H:%M:%S')}] [QUIZ {tag}] Q: {state.question} | A: {canonical_ans} ({note})")
+
+                if was_wrong:
+                    by_who = "user" if (self.watch_only or norm_text(self.last_picked_q) != qk) else "bot"
+                    rec = record_quiz_mistake(
+                        save_q,
+                        wrong_opt or "(missed)",
+                        canonical_ans,
+                        explanation=explanation,
+                        chapter=save_ch,
+                        options=state.options,
+                        by=by_who,
+                        mistakes=self.mistakes,
+                        path=self.mistakes_path,
+                    )
+                    if rec is not None:
+                        self.mistakes_recorded += 1
+                    print(f"[{time.strftime('%H:%M:%S')}] [QUIZ MISTAKE RECORDED] Q: {save_q}")
+                    print(f'    Wrong ({by_who}): "{wrong_opt or "(unknown)"}" -> Correct: "{canonical_ans}"')
+                    if explanation:
+                        print(f"    Behind it: {explanation}")
+                else:
+                    self.correct += 1
+                    mastered = mark_mistake_mastered(save_q, self.mistakes, self.mistakes_path)
+                    if mastered:
+                        self.mastered_count += 1
+                        print(f'[{time.strftime("%H:%M:%S")}] [QUIZ ✔ MASTERED] Q: {save_q} | A: {canonical_ans}')
+                    else:
+                        note = "saved verified to quiz_db.json" if added else "marked verified"
+                        print(f"[{time.strftime('%H:%M:%S')}] [QUIZ ✔] Q: {save_q} | A: {canonical_ans} ({note})")
+
+                self.last_unrevealed_q = ""
+                self.last_unrevealed_opts = []
+                self.last_unrevealed_chapter = ""
+                self.last_picked_opt = ""
+                self.last_picked_q = ""
+
+            if self.watch_only:
+                return "watched_reveal"
 
             if state.bottom_btn is not None and now - self.last_next_ts >= 1.3:
                 up = state.bottom_text.upper()
@@ -747,17 +1089,45 @@ class QuizSession:
                     return "summary_guard"
                 adb.tap(state.bottom_btn[0], state.bottom_btn[1])
                 self.last_next_ts = now
+                self.last_unrevealed_q = ""
+                self.last_unrevealed_opts = []
+                self.last_unrevealed_chapter = ""
+                self.stable_q = ""
+                self.stable_q_hits = 0
                 time.sleep(0.95)
                 return "next"
             return "revealed_wait"
 
         # Question awaiting answer
-        if not state.question or sum(1 for o in state.options if norm_text(o)) < 3:
+        if len(state.question) < 12 or sum(1 for o in state.options if norm_text(o)) < 3:
             return "waiting_ocr"
 
+        self.last_unrevealed_q = state.question
+        self.last_unrevealed_opts = list(state.options)
+        self.last_unrevealed_chapter = state.chapter
+
         qk = norm_text(state.question)
+        if self.watch_only:
+            if qk != self.last_watched_q:
+                self.last_watched_q = qk
+                print(f"[{time.strftime('%H:%M:%S')}] [QUIZ WATCH] Q: {state.question}")
+                idx_h, conf_h, src_h, clar_h = pick_best_option_detailed(
+                    state.question, state.options, self.db, online=False
+                )
+                if src_h in ("db_mistake_recall", "db_verified") and conf_h >= 0.78:
+                    print(f'    [QUIZ WATCH HINT] Known answer: [{idx_h + 1}] "{state.options[idx_h]}" ({src_h})')
+                    if clar_h:
+                        print(f"    {clar_h}")
+            return "watching"
+
         if qk == self.last_tap_q and now - self.last_tap_ts < 2.8:
             return "waiting_reveal"
+
+        if qk != self.stable_q:
+            self.stable_q = qk
+            self.stable_q_hits = 1
+            return "waiting_settle"
+        self.stable_q_hits += 1
 
         idx, conf, src, clarify = pick_best_option_detailed(
             state.question,
@@ -772,6 +1142,9 @@ class QuizSession:
         adb.tap(int(0.50 * w), int(cys[idx]))
         self.last_tap_q = qk
         self.last_tap_ts = now
+        self.last_picked_opt = state.options[idx]
+        self.last_picked_q = state.question
+        self.stable_q_hits = 0
         print(f'[{time.strftime("%H:%M:%S")}] [QUIZ PICK] Q: {state.question} -> [{idx + 1}] "{state.options[idx]}" (conf={conf:.2f}, {src})')
         time.sleep(0.65)
         return "picked"

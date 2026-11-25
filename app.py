@@ -154,6 +154,8 @@ class Acct:
         os.makedirs(self.dir, exist_ok=True)
         self.cfg_path = os.path.join(self.dir, "config.json")
         self.proc = None
+        self.quiz_proc = None
+        self.quiz_mode = ""
         self.state = "stopped"
         self.want = False                     # user wants it running
         self.t_start = 0.0
@@ -466,6 +468,7 @@ class App(tk.Tk):
         self.tabs_frame = tk.Frame(bar, bg=BG)
         self.tabs_frame.pack(side="left")
         self.btn(bar, "⚙ Settings", self.open_settings).pack(side="right")
+        self.btn(bar, "📋 Mistakes", self.open_mistakes).pack(side="right", padx=(0, 6))
         self.btn(bar, "🔌 Connect adb", self.connect_all).pack(side="right", padx=(0, 6))
         self.btn(bar, "+ Add account", self.add_account).pack(side="right", padx=6)
 
@@ -609,32 +612,50 @@ class App(tk.Tk):
         else:
             a.request_stop()
 
-    def run_quiz_once(self, a):
+    def run_quiz_once(self, a, watch=False):
+        qp = getattr(a, "quiz_proc", None)
+        if qp is not None and qp.poll() is None:
+            try:
+                open(os.path.join(a.dir, "STOP"), "w").close()
+            except OSError:
+                pass
+            a.log("stopping quiz worker...", "info")
+            return
         if a.state not in ("stopped", "error"):
-            return messagebox.showinfo("Running", f"Stop '{a.name}' before launching standalone Quiz mode.")
+            return messagebox.showinfo("Running", f"Stop '{a.name}' before launching standalone {'Watch' if watch else 'Quiz'} mode.")
         a.write_config()
         try:
             os.remove(os.path.join(a.dir, "STOP"))
         except OSError:
             pass
         env = a._env()
-        cmd = [sys.executable, "-u", BOT, "quiz", "-s", a.spec["serial"], "--config", a.cfg_path, "--workdir", a.dir]
+        mode_tag = "watch" if watch else "quiz"
+        cmd = [sys.executable, "-u", BOT, "quiz"]
+        if watch:
+            cmd.append("--watch")
+        cmd += ["-s", a.spec["serial"], "--config", a.cfg_path, "--workdir", a.dir]
 
         def _worker():
-            a.log(f"launching standalone Quiz solver on {a.spec['serial']}", "info")
+            a.quiz_mode = mode_tag
+            a.log(f"launching standalone Quiz {'Watch (record mistakes)' if watch else 'Solver'} on {a.spec['serial']}", "info")
             try:
                 kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, cwd=HERE, **kw)
+                a.quiz_proc = p
                 assert p.stdout is not None
                 for ln in p.stdout:
                     s = ln.rstrip()
                     if s:
                         a.log(s)
                 rc = p.wait()
-                a.log(f"Quiz solver exited (code {rc})", "info")
+                a.log(f"Quiz {'Watch' if watch else 'solver'} exited (code {rc})", "info")
             except Exception as e:
                 a.log(f"!! quiz solver failed: {e}", "err")
+            finally:
+                if getattr(a, "quiz_proc", None) is p:
+                    a.quiz_proc = None
+                    a.quiz_mode = ""
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -727,6 +748,13 @@ class App(tk.Tk):
             self.live_win[a.name].lift()
             return
         self.live_win[a.name] = LiveWindow(self, a)
+
+    def open_mistakes(self):
+        if getattr(self, "_mistakes_win", None) is not None and self._mistakes_win.winfo_exists():
+            self._mistakes_win.refresh()
+            self._mistakes_win.lift()
+            return
+        self._mistakes_win = MistakesWindow(self)
 
     # ---------------- loops ----------------
     def tick_fast(self):
@@ -850,7 +878,9 @@ class Card(tk.Frame):
         sw.pack(side="left", padx=4)
         sw.bind("<FocusOut>", lambda e: self.changed())
         sw.bind("<Return>", lambda e: self.changed())
-        self.quiz_btn = app.btn(row, "Quiz", lambda: app.run_quiz_once(a), fg=AMBER, width=6)
+        self.watch_btn = app.btn(row, "Watch", lambda: app.run_quiz_once(a, watch=True), fg=BLUE, width=6)
+        self.watch_btn.pack(side="right", padx=(0, 6))
+        self.quiz_btn = app.btn(row, "Quiz", lambda: app.run_quiz_once(a, watch=False), fg=AMBER, width=6)
         self.quiz_btn.pack(side="right", padx=(0, 6))
         self.run_btn = app.btn(row, "Start", lambda: app.toggle(a), fg=GREEN, bold=True, width=8)
         self.run_btn.pack(side="right", padx=(0, 6))
@@ -880,6 +910,17 @@ class Card(tk.Frame):
             self.run_btn.configure(text="Start", fg=GREEN)
         else:
             self.run_btn.configure(text="Stop", fg=RED)
+        qp = getattr(a, "quiz_proc", None)
+        q_alive = qp is not None and qp.poll() is None
+        if q_alive and getattr(a, "quiz_mode", "") == "watch":
+            self.watch_btn.configure(text="Stop W", fg=RED)
+            self.quiz_btn.configure(text="Quiz", fg=AMBER)
+        elif q_alive:
+            self.quiz_btn.configure(text="Stop Q", fg=RED)
+            self.watch_btn.configure(text="Watch", fg=BLUE)
+        else:
+            self.quiz_btn.configure(text="Quiz", fg=AMBER)
+            self.watch_btn.configure(text="Watch", fg=BLUE)
 
 
 # ============================ dialogs ============================
@@ -960,6 +1001,80 @@ class LiveWindow(tk.Toplevel):
         except OSError:
             pass
         self.destroy()
+
+
+class MistakesWindow(tk.Toplevel):
+    """Displays recorded quiz mistakes, the true answer, and the explanation behind each answer."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("LOTM Quiz — Recorded Mistakes & Answers Behind Them")
+        self.configure(bg=BG)
+        self.geometry("820x560")
+        self.minsize(640, 400)
+        head = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        head.pack(fill="x", padx=12, pady=(12, 8))
+        self.summary_lbl = tk.Label(head, text="Loading mistakes...", bg=CARD, fg=FG, font=(UI_FONT, 10, "bold"))
+        self.summary_lbl.pack(side="left", padx=12, pady=8)
+        app.btn(head, "↻ Refresh", self.refresh, fg=BLUE).pack(side="right", padx=10, pady=6)
+
+        wrap = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        wrap.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.txt = tk.Text(wrap, bg=CARD, fg=FG, font=(MONO_FONT, 9), wrap="word", bd=0,
+                           highlightthickness=0, padx=12, pady=10, state="disabled")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.txt.yview)
+        self.txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.txt.pack(fill="both", expand=True)
+        self.txt.tag_configure("hdr_unm", foreground=AMBER, font=(UI_FONT, 9, "bold"))
+        self.txt.tag_configure("hdr_mast", foreground=GREEN, font=(UI_FONT, 9, "bold"))
+        self.txt.tag_configure("q", foreground=FG, font=(UI_FONT, 10, "bold"))
+        self.txt.tag_configure("wrong", foreground=RED)
+        self.txt.tag_configure("right", foreground=GREEN)
+        self.txt.tag_configure("expl", foreground=BLUE)
+        self.txt.tag_configure("mute", foreground=MUTED)
+        self.refresh()
+
+    def refresh(self):
+        m_path = os.path.join(HERE, "quiz_mistakes.json")
+        rows = []
+        if os.path.isfile(m_path):
+            try:
+                with open(m_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    rows = [r for r in data if isinstance(r, dict) and r.get("q")]
+            except Exception:
+                rows = []
+        n_mast = sum(1 for r in rows if r.get("mastered"))
+        n_unm = len(rows) - n_mast
+        self.summary_lbl.configure(
+            text=f"Total Mistakes: {len(rows)}   |   Unmastered: {n_unm}   |   Mastered: {n_mast}"
+        )
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        if not rows:
+            self.txt.insert("end", "No mistakes recorded yet.\n\nUse Watch (play manually) or Quiz (auto) — whenever a question is missed, the mistake, correct answer, and Wiki explanation behind it will appear here automatically.\n", "mute")
+        else:
+            # Unmastered first, most recently failed first
+            unm_sorted = sorted([r for r in rows if not r.get("mastered")], key=lambda r: r.get("last_failed_at", ""), reverse=True)
+            mast_sorted = sorted([r for r in rows if r.get("mastered")], key=lambda r: r.get("last_failed_at", ""), reverse=True)
+            for idx, r in enumerate(unm_sorted + mast_sorted, 1):
+                mast = bool(r.get("mastered"))
+                badge = "MASTERED" if mast else "UNMASTERED"
+                ch = f"  [{r['chapter']}]" if r.get("chapter") else ""
+                meta = f"fails={r.get('fail_count', 1)}  by={r.get('by', '?')}  last={r.get('last_failed_at', '')}{ch}"
+                self.txt.insert("end", f"{idx}. [{badge}] ", "hdr_mast" if mast else "hdr_unm")
+                self.txt.insert("end", meta + "\n", "mute")
+                self.txt.insert("end", f"Q: {r.get('q', '')}\n", "q")
+                wrongs = ", ".join(r.get("wrong_answers", []) or []) or "(none recorded)"
+                self.txt.insert("end", f"   Wrong:   {wrongs}\n", "wrong")
+                self.txt.insert("end", f"   Correct: {r.get('correct_answer', '')}\n", "right")
+                if r.get("explanation"):
+                    self.txt.insert("end", f"   Behind it: {r['explanation']}\n", "expl")
+                self.txt.insert("end", "\n")
+        self.txt.configure(state="disabled")
 
 
 if __name__ == "__main__":
