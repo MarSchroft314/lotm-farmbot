@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from lotm_lore import norm_text, score_canon_options
+from quiz_online import is_negated_question, seek_online_answer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_QUIZ_DB = os.path.join(HERE, "quiz_db.json")
@@ -441,22 +442,31 @@ def parse_quiz_state(bgr: np.ndarray, cys: List[float], ocr: QuizOcr) -> QuizSta
     )
 
 
-def load_quiz_db(path: str = DEFAULT_QUIZ_DB) -> List[Dict[str, str]]:
+def load_quiz_db(path: str = DEFAULT_QUIZ_DB) -> List[Dict[str, Any]]:
     if not os.path.isfile(path):
         return []
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        out: List[Dict[str, str]] = []
+        out: List[Dict[str, Any]] = []
         for item in data:
             if isinstance(item, dict) and item.get("q") and item.get("a"):
-                out.append({"q": str(item["q"]).strip(), "a": str(item["a"]).strip()})
+                row: Dict[str, Any] = {"q": str(item["q"]).strip(), "a": str(item["a"]).strip()}
+                if item.get("verified"):
+                    row["verified"] = True
+                out.append(row)
         return out
     except Exception:
         return []
 
 
-def upsert_quiz_db(question: str, answer: str, db: List[Dict[str, str]], path: str = DEFAULT_QUIZ_DB) -> bool:
+def upsert_quiz_db(
+    question: str,
+    answer: str,
+    db: List[Dict[str, Any]],
+    path: str = DEFAULT_QUIZ_DB,
+    verified: bool = False,
+) -> bool:
     """Insert or refine canonical Q&A atomically in quiz_db.json. Returns True if newly added."""
     q_clean = " ".join((question or "").split()).strip()
     a_clean = " ".join((answer or "").split()).strip()
@@ -467,17 +477,24 @@ def upsert_quiz_db(question: str, answer: str, db: List[Dict[str, str]], path: s
         return False
     for row in db:
         if norm_text(row.get("q", "")) == qk:
-            if norm_text(row.get("a", "")) == norm_text(a_clean):
+            same_a = norm_text(row.get("a", "")) == norm_text(a_clean)
+            was_ver = bool(row.get("verified"))
+            if same_a and (not verified or was_ver):
                 return False
             row["a"] = a_clean
+            if verified:
+                row["verified"] = True
             _atomic_save_db(db, path)
             return False
-    db.append({"q": q_clean, "a": a_clean})
+    entry: Dict[str, Any] = {"q": q_clean, "a": a_clean}
+    if verified:
+        entry["verified"] = True
+    db.append(entry)
     _atomic_save_db(db, path)
     return True
 
 
-def _atomic_save_db(db: List[Dict[str, str]], path: str) -> None:
+def _atomic_save_db(db: List[Dict[str, Any]], path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -503,23 +520,62 @@ def _match_str(a: str, b: str) -> float:
     return 0.55 * f1 + 0.45 * seq
 
 
-def pick_best_option(question: str, options: List[str], db: List[Dict[str, str]]) -> Tuple[int, float, str]:
-    """Choose best option index [0..3] via Layer 1 (DB), Layer 2 (Full-Novel Canon), Layer 3 (Fallback)."""
+def pick_best_option_detailed(
+    question: str,
+    options: List[str],
+    db: List[Dict[str, Any]],
+    online: bool = True,
+    online_mode: str = "auto",
+    api_key: str = "",
+) -> Tuple[int, float, str, str]:
+    """Choose best option [0..3] via Verified DB -> Local DB+Canon -> Live Online Wiki/RAG -> Fallback.
+
+    Returns (best_idx, confidence, source, clarify_note).
+    """
     valid_idxs = [i for i, o in enumerate(options) if norm_text(o)]
     if not valid_idxs:
-        return 0, 0.0, "empty_fallback"
+        return 0, 0.0, "empty_fallback", ""
 
+    negated = is_negated_question(question)
     qn = norm_text(question)
     q_toks = set(qn.split())
     m_qseq = _SEQ_RE.search(qn)
     q_seq = m_qseq.group(1) if m_qseq else None
 
-    # --- Layer 1: Direct quiz_db.json Q&A match (guarding sequence number equality) ---
-    best_db_idx = -1
-    best_db_score = 0.0
+    # --- Layer 0: Verified Fast Path (0ms, no network) ---
+    if not negated:
+        best_v_idx = -1
+        best_v_score = 0.0
+        for entry in db:
+            if not entry.get("verified"):
+                continue
+            eq, ea = entry.get("q", ""), entry.get("a", "")
+            eqn = norm_text(eq)
+            if not eqn:
+                continue
+            m_eseq = _SEQ_RE.search(eqn)
+            e_seq = m_eseq.group(1) if m_eseq else None
+            if q_seq is not None and e_seq is not None and q_seq != e_seq:
+                continue
+            etoks = set(eqn.split())
+            tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
+            q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.98 if qn == eqn else 0.0)
+            if q_sim < 0.80:
+                continue
+            for i in valid_idxs:
+                o_sim = _match_str(options[i], ea)
+                if o_sim >= 0.70:
+                    comb = 0.45 * q_sim + 0.55 * o_sim
+                    if comb > best_v_score:
+                        best_v_score = comb
+                        best_v_idx = i
+        if best_v_idx >= 0 and online_mode != "always":
+            return best_v_idx, min(1.0, best_v_score), "db_verified", ""
+
+    # --- Layer 1 & 2: Local seed DB + Full-Novel Canon Matrix ---
+    db_opt_scores = [0.0] * len(options)
     for entry in db:
-        eq = entry.get("q", "")
-        ea = entry.get("a", "")
+        eq, ea = entry.get("q", ""), entry.get("a", "")
         eqn = norm_text(eq)
         if not eqn:
             continue
@@ -527,49 +583,100 @@ def pick_best_option(question: str, options: List[str], db: List[Dict[str, str]]
         e_seq = m_eseq.group(1) if m_eseq else None
         if q_seq is not None and e_seq is not None and q_seq != e_seq:
             continue
-
         etoks = set(eqn.split())
-        cov_q = len(q_toks & etoks) / max(1, len(q_toks))
-        cov_e = len(q_toks & etoks) / max(1, len(etoks))
-        tok_sc = 0.5 * cov_q + 0.5 * cov_e
-        seq_sc = difflib.SequenceMatcher(None, qn, eqn).ratio()
-        q_sim = max(0.55 * tok_sc + 0.45 * seq_sc, 0.95 if qn == eqn else 0.0)
+        tok_sc = 0.5 * (len(q_toks & etoks) / max(1, len(q_toks))) + 0.5 * (len(q_toks & etoks) / max(1, len(etoks)))
+        q_sim = max(0.55 * tok_sc + 0.45 * difflib.SequenceMatcher(None, qn, eqn).ratio(), 0.95 if qn == eqn else 0.0)
         if q_sim < 0.68:
             continue
-
         for i in valid_idxs:
             o_sim = _match_str(options[i], ea)
             if o_sim >= 0.62:
                 comb = 0.45 * q_sim + 0.55 * o_sim
-                if comb > best_db_score:
-                    best_db_score = comb
-                    best_db_idx = i
+                if comb > db_opt_scores[i]:
+                    db_opt_scores[i] = comb
 
-    # --- Layer 2: Full-Novel Canon Matrix (22 pathways x 10 seqs, Vol 1-8 lore, distractor penalties) ---
     canon_results = score_canon_options(question, options)
-    best_canon_idx = max(valid_idxs, key=lambda i: canon_results[i][0])
-    best_canon_score, best_canon_why = canon_results[best_canon_idx]
+    canon_opt_scores = [s for s, _ in canon_results]
+    local_scores = [max(db_opt_scores[i], canon_opt_scores[i]) for i in range(len(options))]
 
-    # Combine Layer 1 & Layer 2 cleanly
-    if best_db_idx >= 0 and best_db_score >= 0.82:
-        return best_db_idx, min(1.0, best_db_score), "db_exact"
-    if best_canon_idx >= 0 and best_canon_score >= best_db_score and best_canon_score >= 0.35:
-        return best_canon_idx, min(1.0, best_canon_score), best_canon_why
-    if best_db_idx >= 0:
-        return best_db_idx, min(1.0, best_db_score), "db_match"
-    if best_canon_score > 0.05:
-        return best_canon_idx, min(1.0, best_canon_score), best_canon_why
+    if negated and sum(1 for i in valid_idxs if local_scores[i] >= 0.45) >= 2:
+        local_idx = min(valid_idxs, key=lambda i: local_scores[i])
+        top_pos = max(local_scores[i] for i in valid_idxs)
+        raw_margin = top_pos - local_scores[local_idx]
+        local_conf = min(1.0, max(0.70, 0.55 + 0.35 * (raw_margin / max(0.5, top_pos))))
+        local_src = "canon_negated"
+    else:
+        local_idx = max(valid_idxs, key=lambda i: local_scores[i])
+        raw_top1 = local_scores[local_idx]
+        raw_sorted = sorted([local_scores[i] for i in valid_idxs], reverse=True)
+        raw_top2 = raw_sorted[1] if len(raw_sorted) > 1 else 0.0
+        raw_margin = max(0.0, raw_top1 - raw_top2)
+        local_conf = min(1.0, max(0.0, raw_top1))
+        if db_opt_scores[local_idx] >= 0.82 and db_opt_scores[local_idx] >= canon_opt_scores[local_idx]:
+            local_src = "db_exact"
+        elif canon_opt_scores[local_idx] >= db_opt_scores[local_idx] and canon_opt_scores[local_idx] >= 0.35:
+            local_src = canon_results[local_idx][1]
+        elif db_opt_scores[local_idx] > 0.0:
+            local_src = "db_match"
+        elif canon_opt_scores[local_idx] > 0.05:
+            local_src = canon_results[local_idx][1]
+        else:
+            local_src = "fallback_first"
 
-    return valid_idxs[0], 0.0, "fallback_first"
+    # --- Layer 3: Live Online LOTM Wiki / Wikipedia / LLM Clarifier ---
+    need_online = online and (
+        online_mode == "always" or local_conf < 0.86 or raw_margin < 0.25 or negated
+    )
+    if need_online:
+        on_res = seek_online_answer(question, options, api_key=api_key)
+        clarify = f"Wiki ({on_res.page_title}): {on_res.snippet}" if (on_res.page_title or on_res.snippet) else ""
+        if on_res.source == "llm_rag":
+            return on_res.best_idx, on_res.confidence, "llm_rag", clarify
+        if on_res.source == "wiki_negated":
+            return on_res.best_idx, on_res.confidence, "wiki_negated", clarify
+        if on_res.confidence >= 0.45:
+            if on_res.best_idx == local_idx:
+                merged_conf = min(1.0, max(on_res.confidence, local_conf, 0.55 * on_res.confidence + 0.45 * local_conf))
+                return on_res.best_idx, merged_conf, f"{local_src}+{on_res.source}" if local_conf >= 0.50 else on_res.source, clarify
+            if local_conf < 0.78 or on_res.confidence >= local_conf:
+                return on_res.best_idx, on_res.confidence, on_res.source, clarify
+            return local_idx, local_conf, local_src, clarify
+
+    return local_idx, local_conf, local_src, ""
+
+
+def pick_best_option(
+    question: str,
+    options: List[str],
+    db: List[Dict[str, Any]],
+    online: bool = True,
+    online_mode: str = "auto",
+    api_key: str = "",
+) -> Tuple[int, float, str]:
+    """Choose best option index [0..3], returning backwards-compatible (idx, conf, source)."""
+    idx, conf, src, _ = pick_best_option_detailed(
+        question, options, db, online=online, online_mode=online_mode, api_key=api_key
+    )
+    return idx, conf, src
 
 
 class QuizSession:
     """Stateful controller for solving Random Divination quizzes and learning every new answer."""
 
-    def __init__(self, db_path: str = DEFAULT_QUIZ_DB, ocr_scale: float = 1.5) -> None:
+    def __init__(
+        self,
+        db_path: str = DEFAULT_QUIZ_DB,
+        ocr_scale: float = 1.5,
+        online: bool = True,
+        online_mode: str = "auto",
+        api_key: str = "",
+    ) -> None:
         self.db_path = db_path
         self.db = load_quiz_db(db_path)
         self.ocr = QuizOcr(scale=ocr_scale)
+        self.online = online
+        self.online_mode = online_mode
+        self.api_key = api_key
         self.answered = 0
         self.correct = 0
         self.learned_count = 0
@@ -627,11 +734,11 @@ class QuizSession:
                 was_right = (state.red_idx is None and state.green_idx is not None)
                 if was_right:
                     self.correct += 1
-                added = upsert_quiz_db(state.question, canonical_ans, self.db, self.db_path)
+                added = upsert_quiz_db(state.question, canonical_ans, self.db, self.db_path, verified=True)
                 if added:
                     self.learned_count += 1
                 tag = "✔" if was_right else "✘->LEARNED"
-                note = "saved to quiz_db.json" if added else "verified"
+                note = "saved verified to quiz_db.json" if added else "marked verified"
                 print(f"[{time.strftime('%H:%M:%S')}] [QUIZ {tag}] Q: {state.question} | A: {canonical_ans} ({note})")
 
             if state.bottom_btn is not None and now - self.last_next_ts >= 1.3:
@@ -652,7 +759,16 @@ class QuizSession:
         if qk == self.last_tap_q and now - self.last_tap_ts < 2.8:
             return "waiting_reveal"
 
-        idx, conf, src = pick_best_option(state.question, state.options, self.db)
+        idx, conf, src, clarify = pick_best_option_detailed(
+            state.question,
+            state.options,
+            self.db,
+            online=self.online,
+            online_mode=self.online_mode,
+            api_key=self.api_key,
+        )
+        if clarify:
+            print(f"[{time.strftime('%H:%M:%S')}] [QUIZ CLARIFY] {clarify}")
         adb.tap(int(0.50 * w), int(cys[idx]))
         self.last_tap_q = qk
         self.last_tap_ts = now

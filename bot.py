@@ -268,7 +268,7 @@ def load_cfg(path):
     cfg = {"stick_anchor": [0.30, 0.80], "stick_radius": 0.10, "tick": 0.25, "move_interval": 0.30,
            "restart_tap": None, "far_timeout": 5.0, "tap_next_wave": False, "next_cooldown": 4.0, "next_loot_grace": 8.0,
            "menu_timeout": 10.0, "dialog_cooldown": 1.6, "style": "balanced", "loot_priority": "balanced",
-           "quiz_enabled": True,
+           "quiz_enabled": True, "quiz_online": True, "quiz_online_mode": "auto", "quiz_api_key": "",
            "booster": "health",
            # bottom-right skill (Gale Volley): tap when visually charged, enemies near, from wave `skill_min_wave`
            "skill_enabled": True, "skill_btn": [0.137, 0.168],   # distance from right / bottom edge, as a fraction of screen WIDTH
@@ -316,7 +316,11 @@ def cmd_quiz(args):
     tune_windows()
     cfg = load_cfg(args.config or os.path.join(HERE, "config.json"))
     adb = Adb(args.serial, args.touch, cfg["move_interval"])
-    quiz = QuizSession()
+    quiz = QuizSession(
+        online=bool(cfg.get("quiz_online", True)),
+        online_mode=str(cfg.get("quiz_online_mode", "auto")),
+        api_key=str(cfg.get("quiz_api_key", "")),
+    )
     hook = Hook(WORK, args.config or os.path.join(HERE, "config.json"))
     seen_quiz = False
     non_quiz_streak = 0
@@ -472,7 +476,11 @@ def cmd_run(args):
     om = ObstacleMemory()
     obs = RoundObserver(WORK, style=cfg.get("style", "balanced"))
     obs.start_round(time.time())
-    quiz = QuizSession()
+    quiz = QuizSession(
+        online=bool(cfg.get("quiz_online", True)),
+        online_mode=str(cfg.get("quiz_online_mode", "auto")),
+        api_key=str(cfg.get("quiz_api_key", "")),
+    )
     prev_collected = 0
     last_adapt_wave = None
     last_img, last_sc = None, None
