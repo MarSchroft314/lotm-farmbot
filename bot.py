@@ -152,27 +152,34 @@ class Adb:
     command queue never balloons (the main cause of MuMu and cmd hangs in the old version)."""
 
     def __init__(self, serial=None, touch="motionevent", move_interval=0.30):
+        self.serial = serial
         self.base = [os.environ.get("FARMBOT_ADB") or "adb"] + (["-s", serial] if serial else [])
         self.touch_mode = touch
         self.ev_dev = None
+        self.ev_prefix = ""
         self.ev_max = (32767, 32767)
         self.ev_orient = 0
         self.W = 720
         self.H = 1280
         self.move_interval = move_interval
-        self.sh = subprocess.Popen(self.base + ["shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, text=True, bufsize=1,
-                                   start_new_session=(os.name != "nt"), **_NOWIN)     # Ctrl+C does not kill the shell, so UP can still be sent
+        self.sh = None
         self.sent = 0
         self.acked = 0
         self.pend_since = 0.0
-        threading.Thread(target=self._reader, daemon=True).start()
         self.down = False
         self.last = None             # joystick point currently held
         self.last_send = 0.0
         self.swipe_end = 0.0
+        self._tid = 10
+        self._cap_fails = 0
+        self._hold_since = 0.0
+        self._need_repress = False
+        self._open_shell()
         if self.touch_mode == "motionevent":
-            sdk_out = self.run("shell", "getprop", "ro.build.version.sdk").stdout.decode(errors="ignore").strip()
+            try:
+                sdk_out = self.run("shell", "getprop", "ro.build.version.sdk", timeout=6.0).stdout.decode(errors="ignore").strip()
+            except subprocess.TimeoutExpired:
+                sdk_out = ""
             if sdk_out.isdigit() and int(sdk_out) < 29:
                 if self._probe_evdev():
                     self.touch_mode = "evdev"
@@ -183,10 +190,46 @@ class Adb:
                 else:
                     self.touch_mode = "swipe"
                     print(f"Android SDK {sdk_out} (< 29) does not support input motionevent -> auto-switching touch mode to swipe")
+        self.unstick()
+
+    def _open_shell(self):
+        old = self.sh
+        if old is not None:
+            try:
+                if old.stdin:
+                    old.stdin.close()
+            except Exception:
+                pass
+            try:
+                if old.poll() is None:
+                    old.terminate()
+            except Exception:
+                pass
+        self.sh = subprocess.Popen(
+            self.base + ["shell"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            start_new_session=(os.name != "nt"),
+            **_NOWIN,
+        )     # Ctrl+C does not kill the shell, so UP can still be sent
+        self.sent = 0
+        self.acked = 0
+        self.pend_since = 0.0
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _next_tid(self):
+        self._tid = 1 if self._tid >= 60000 else self._tid + 1
+        return self._tid
 
     def _probe_evdev(self):
         """Find a writable multitouch evdev node + max raw axes + SurfaceOrientation for Android < 10."""
-        pl = self.run("shell", "getevent", "-pl").stdout.decode(errors="ignore")
+        try:
+            pl = self.run("shell", "getevent", "-pl", timeout=6.0).stdout.decode(errors="ignore")
+        except subprocess.TimeoutExpired:
+            return False
         parts = re.split(r"(?=add device \d+:)", pl)
         for blk in parts:
             m_dev = re.search(r"add device \d+:\s*(/dev/input/event\d+)", blk)
@@ -195,15 +238,30 @@ class Adb:
             if "ABS_MT_POSITION_X" not in blk or "ABS_MT_POSITION_Y" not in blk or "BTN_TOUCH" not in blk:
                 continue
             dev = m_dev.group(1).strip()
-            chk = self.run("shell", f"test -w {dev} && echo OK").stdout.decode(errors="ignore")
+            try:
+                chk = self.run("shell", f"test -w {dev} && echo OK", timeout=5.0).stdout.decode(errors="ignore")
+            except subprocess.TimeoutExpired:
+                continue
             if "OK" not in chk:
                 continue
             mx_m = re.search(r"ABS_MT_POSITION_X[^\n]*\bmax\s+(\d+)", blk)
             my_m = re.search(r"ABS_MT_POSITION_Y[^\n]*\bmax\s+(\d+)", blk)
             mx = int(mx_m.group(1)) if mx_m else 32767
             my = int(my_m.group(1)) if my_m else 32767
-            di = self.run("shell", "dumpsys", "input").stdout.decode(errors="ignore")
+            try:
+                di = self.run("shell", "dumpsys", "input", timeout=6.0).stdout.decode(errors="ignore")
+            except subprocess.TimeoutExpired:
+                di = ""
             mo = re.search(r"SurfaceOrientation:\s*([0-3])", di) or re.search(r"Viewport:[^\n]*\borientation=([0-3])", di)
+            try:
+                dd_chk = self.run(
+                    "shell",
+                    f"sendevent -- {dev} 0 0 0 2>/dev/null && sendevent -- {dev} 3 57 -1 2>/dev/null && echo DD || echo NODD",
+                    timeout=4.0,
+                ).stdout.decode(errors="ignore")
+                self.ev_prefix = f"sendevent -- {dev}" if "DD" in dd_chk else f"sendevent {dev}"
+            except subprocess.TimeoutExpired:
+                self.ev_prefix = f"sendevent {dev}"
             self.ev_dev = dev
             self.ev_max = (mx, my)
             self.ev_orient = int(mo.group(1)) if mo else 0
@@ -238,23 +296,29 @@ class Adb:
         if p > 0:
             if self.pend_since == 0.0:
                 self.pend_since = time.time()
-            elif time.time() - self.pend_since > 4.0:       # lost ack -> treat as done, avoid getting stuck
+            elif time.time() - self.pend_since > 2.0:       # lost ack -> treat as done, force clean re-press
                 self.acked = self.sent
                 self.pend_since = 0.0
+                self._need_repress = True
+                if self.sh is None or self.sh.poll() is not None:
+                    self._open_shell()
                 p = 0
         else:
             self.pend_since = 0.0
         return p
 
-    def run(self, *a, **kw):
-        return subprocess.run(self.base + list(a), capture_output=True, **_NOWIN, **kw)
+    def run(self, *a, timeout=10.0, **kw):
+        return subprocess.run(self.base + list(a), capture_output=True, timeout=timeout, **_NOWIN, **kw)
 
     def size(self):
         img = self.screencap()
         if img is not None:
             self.W, self.H = int(img.shape[1]), int(img.shape[0])
             return self.W, self.H
-        out = self.run("shell", "wm", "size").stdout.decode(errors="ignore")
+        try:
+            out = self.run("shell", "wm", "size", timeout=6.0).stdout.decode(errors="ignore")
+        except subprocess.TimeoutExpired:
+            out = ""
         toks = out.strip().split()
         if not toks or "x" not in toks[-1]:
             raise SystemExit("Could not read screen size from ADB — check device connection")
@@ -263,27 +327,63 @@ class Adb:
         return self.W, self.H
 
     def screencap(self):
-        out = self.run("exec-out", "screencap").stdout
-        if len(out) > 12:
-            w, h, _ = struct.unpack("<III", out[:12])
-            if len(out) >= w * h * 4 + 12 and w < 10000 and h < 10000:
-                a = np.frombuffer(out[-w * h * 4:], np.uint8).reshape(h, w, 4)
-                return cv2.cvtColor(a, cv2.COLOR_RGBA2BGR)
-        r = self.run("exec-out", "screencap", "-p")                   # PNG fallback
-        if len(r.stdout) < 100:
-            err = (r.stderr or b"").decode(errors="ignore").strip() or "adb returned no data"
-            raise SystemExit(f"Could not capture the screen: {err}\n"
-                             "-> Check that MuMu is running, then: adb connect 127.0.0.1:16384 and adb devices")
-        return cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR)
+        try:
+            r_raw = self.run("exec-out", "screencap", timeout=6.0)
+            out = r_raw.stdout
+            if len(out) > 12:
+                w, h, _ = struct.unpack("<III", out[:12])
+                if len(out) >= w * h * 4 + 12 and 0 < w < 10000 and 0 < h < 10000:
+                    a = np.frombuffer(out[-w * h * 4:], np.uint8).reshape(h, w, 4)
+                    self._cap_fails = 0
+                    return cv2.cvtColor(a, cv2.COLOR_RGBA2BGR)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            r = self.run("exec-out", "screencap", "-p", timeout=6.0)        # PNG fallback
+            if len(r.stdout) >= 100:
+                img = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    self._cap_fails = 0
+                    return img
+        except subprocess.TimeoutExpired:
+            pass
+
+        self._cap_fails += 1
+        if self._cap_fails >= 2:
+            try:
+                self.release()
+            except Exception:
+                pass
+            if self.serial and ":" in self.serial:
+                try:
+                    subprocess.run([self.base[0], "connect", self.serial], capture_output=True, timeout=5, **_NOWIN)
+                except Exception:
+                    pass
+        if self._cap_fails >= 6:
+            try:
+                self.unstick()
+            except Exception:
+                pass
+            raise SystemExit("screen capture stalled repeatedly")
+        return None
 
     def _w(self, cmd):
-        try:
-            self.sh.stdin.write(cmd + "; echo @\n")
-            self.sh.stdin.flush()
-            self.sent += 1
-            self.last_send = time.time()
-        except (BrokenPipeError, ValueError, OSError):
-            raise SystemExit("adb connection lost")
+        for attempt in range(2):
+            if self.sh is None or self.sh.poll() is not None:
+                self._open_shell()
+                self._need_repress = True
+            try:
+                self.sh.stdin.write(cmd + "; echo @\n")
+                self.sh.stdin.flush()
+                self.sent += 1
+                self.last_send = time.time()
+                return
+            except (BrokenPipeError, ValueError, OSError):
+                if attempt == 0:
+                    self._open_shell()
+                    self._need_repress = True
+                    continue
+                raise SystemExit("adb connection lost")
 
     def drain(self, timeout=2.0):
         t = time.time()
@@ -292,15 +392,18 @@ class Adb:
 
     def tap(self, x, y):
         self.release()
-        self.drain()
+        self.drain(1.0)
         self._w(f"input tap {int(x)} {int(y)}")
         time.sleep(0.35)
-        self.drain()
+        self.drain(1.5)
 
     def hold(self, ax, ay, tx, ty, dur=0.6, urgent=False):
         """Hold the joystick: press at (ax,ay), drag to (tx,ty). Only sends a command when the direction changes, at most
         1 command per move_interval and only when the previous command has finished."""
         tgt = (int(tx), int(ty))
+        if self._need_repress:
+            self.release()
+            self._need_repress = False
         if self.touch_mode == "motionevent":
             if self.pending >= 1:
                 return
@@ -308,6 +411,7 @@ class Adb:
                 self._w(f"input motionevent DOWN {int(ax)} {int(ay)}; input motionevent MOVE {tgt[0]} {tgt[1]}")
                 self.down = True
                 self.last = tgt
+                self._hold_since = time.time()
                 return
             if tgt == self.last or time.time() - self.last_send < (0.08 if urgent else self.move_interval):
                 return
@@ -316,22 +420,24 @@ class Adb:
         elif self.touch_mode == "evdev":
             if self.pending >= 1:
                 return
-            d = self.ev_dev
+            se = self.ev_prefix or f"sendevent {self.ev_dev}"
             if not self.down:
+                tid = self._next_tid()
                 rx0, ry0 = self._ev_xy(ax, ay)
                 rx1, ry1 = self._ev_xy(tgt[0], tgt[1])
                 self._w(
-                    f"sendevent {d} 3 47 0; sendevent {d} 3 57 1; sendevent {d} 3 53 {rx0}; sendevent {d} 3 54 {ry0}; "
-                    f"sendevent {d} 1 330 1; sendevent {d} 0 0 0; "
-                    f"sendevent {d} 3 53 {rx1}; sendevent {d} 3 54 {ry1}; sendevent {d} 0 0 0"
+                    f"{se} 3 47 0; {se} 3 57 {tid}; {se} 3 53 {rx0}; {se} 3 54 {ry0}; "
+                    f"{se} 1 330 1; {se} 0 0 0; "
+                    f"{se} 3 53 {rx1}; {se} 3 54 {ry1}; {se} 0 0 0"
                 )
                 self.down = True
                 self.last = tgt
+                self._hold_since = time.time()
                 return
             if tgt == self.last or time.time() - self.last_send < (0.08 if urgent else self.move_interval):
                 return
             rx1, ry1 = self._ev_xy(tgt[0], tgt[1])
-            self._w(f"sendevent {d} 3 53 {rx1}; sendevent {d} 3 54 {ry1}; sendevent {d} 0 0 0")
+            self._w(f"{se} 3 47 0; {se} 3 53 {rx1}; {se} 3 54 {ry1}; {se} 0 0 0")
             self.last = tgt
         else:   # swipe: old Android, the joystick is lifted between commands
             now = time.time()
@@ -342,17 +448,46 @@ class Adb:
                 self.swipe_end = now + d_eff
 
     def release(self):
+        lx, ly = self.last if self.last else (int(self.W * 0.30), int(self.H * 0.80))
         if self.touch_mode == "motionevent" and self.down:
-            self.drain(1.0)
-            self._w("input motionevent UP 0 0")
+            self.drain(0.8)
+            self._w(f"input motionevent UP {int(lx)} {int(ly)}")
             self.down = False
             self.last = None
+            self._hold_since = 0.0
         elif self.touch_mode == "evdev" and self.down:
-            self.drain(1.0)
-            d = self.ev_dev
-            self._w(f"sendevent {d} 3 47 0; sendevent {d} 3 57 4294967295; sendevent {d} 1 330 0; sendevent {d} 0 0 0")
+            self.drain(0.8)
+            se = self.ev_prefix or f"sendevent {self.ev_dev}"
+            self._w(f"{se} 3 47 0; {se} 3 57 -1; {se} 1 330 0; {se} 0 0 0")
             self.down = False
             self.last = None
+            self._hold_since = 0.0
+
+    def unstick(self):
+        """Force-release any lingering evdev Slot 0 or Android motionevent touch state."""
+        lx, ly = self.last if self.last else (int(self.W * 0.30), int(self.H * 0.80))
+        parts = []
+        if self.ev_dev:
+            se = self.ev_prefix or f"sendevent {self.ev_dev}"
+            parts.append(f"{se} 3 47 0; {se} 3 57 -1; {se} 1 330 0; {se} 0 0 0")
+        else:
+            parts.append(
+                "if test -w /dev/input/event4; then "
+                "(sendevent -- /dev/input/event4 3 47 0 2>/dev/null || sendevent /dev/input/event4 3 47 0); "
+                "(sendevent -- /dev/input/event4 3 57 -1 2>/dev/null || sendevent /dev/input/event4 3 57 -1); "
+                "(sendevent -- /dev/input/event4 1 330 0 2>/dev/null || sendevent /dev/input/event4 1 330 0); "
+                "(sendevent -- /dev/input/event4 0 0 0 2>/dev/null || sendevent /dev/input/event4 0 0 0); fi"
+            )
+        if self.touch_mode == "motionevent":
+            parts.append(f"input motionevent UP {int(lx)} {int(ly)}; input motionevent CANCEL {int(lx)} {int(ly)}")
+        try:
+            self.run("shell", "; ".join(parts), timeout=4.0)
+        except Exception:
+            pass
+        self.down = False
+        self.last = None
+        self._hold_since = 0.0
+        self._need_repress = False
 
 
 def load_cfg(path):
@@ -472,6 +607,10 @@ def cmd_quiz(args):
         quiz.close()
         try:
             adb.release()
+        except BaseException:
+            pass
+        try:
+            adb.unstick()
         except BaseException:
             pass
         print(
@@ -598,6 +737,9 @@ def cmd_run(args):
     mh = collections.deque()
     last_stuck = 0.0
     esc_v, esc_until = None, 0.0
+    no_hud_streak = 0
+    last_repress = 0.0
+    no_cam_hits = 0
     prefer = (cfg.get("booster", "health"),)      # health | damage | crit | critdmg
     print(f"Card pick after wave 10/20/30: {prefer[0]}")
     nohud_sleep = 1.0
@@ -612,6 +754,7 @@ def cmd_run(args):
             t0 = time.time()
             img = adb.screencap()
             if img is None:
+                time.sleep(0.25)
                 continue
             last_img = img
             now = time.time()
@@ -640,6 +783,8 @@ def cmd_run(args):
                     hook.live(img)
                     adb.release()
                     no_hud_since = None
+                    no_hud_streak = 0
+                    no_cam_hits = 0
                     cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                     prev_collected = 0
                     last_adapt_wave = None
@@ -654,6 +799,8 @@ def cmd_run(args):
                     hook.state, hook.mode = "quiz", "divination summary (coin guard)"
                     hook.live(img)
                     adb.release()
+                    quiz.last_seen_quiz_ts = now
+                    no_hud_streak = 0
                     if now - quiz.last_next_ts > 5.0:
                         print(f"[{time.strftime('%H:%M:%S')}] [QUIZ] Divination finished — waiting on summary screen to protect coins")
                         quiz.last_next_ts = now
@@ -664,6 +811,8 @@ def cmd_run(args):
                 hook.live(img)
                 adb.release()
                 no_hud_since = None
+                no_hud_streak = 0
+                no_cam_hits = 0
                 cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                 prev_collected = 0
                 last_adapt_wave = None
@@ -676,9 +825,14 @@ def cmd_run(args):
             last_sc = sc
             hook.live(img, sc)
             if not sc.hud_ok:
+                no_hud_streak += 1
+                if no_hud_streak < 3:
+                    time.sleep(0.18)
+                    continue
                 hook.state, hook.mode = "menu", "no HUD"
                 no_hud_since = no_hud_since or now
                 adb.release()
+                no_cam_hits = 0
                 cam.update(None); mem.reset(); cmem.reset(); mb.reset(); om.reset(); pl.reset_run()
                 prev_collected = 0
                 if now - no_hud_since > cfg["menu_timeout"]:
@@ -693,6 +847,7 @@ def cmd_run(args):
                 time.sleep(nohud_sleep)
                 nohud_sleep = min(3.0, nohud_sleep + 0.5)   # unknown screen: capture less and less often to go easy on the machine
                 continue
+            no_hud_streak = 0
             no_hud_since = None
             nohud_sleep = 1.0
 
@@ -701,6 +856,11 @@ def cmd_run(args):
             is_moving = adb.down or (adb.touch_mode == "swipe" and now < adb.swipe_end)
             if is_moving and not cam.ok:
                 bad_cam += 1
+                no_cam_hits += 1
+                if no_cam_hits >= 4 and now - last_repress > 2.5:
+                    adb.release()
+                    no_cam_hits = 0
+                    last_repress = now
                 if bad_cam >= 8:                 # camera tracking failed for too long -> remembered positions are no longer reliable
                     mem.reset()
                     prev_collected = 0
@@ -708,6 +868,9 @@ def cmd_run(args):
                     bad_cam = 0
             elif cam.ok:
                 bad_cam = 0
+                no_cam_hits = 0
+            else:
+                no_cam_hits = 0
             hearts = getattr(sc, "hearts", np.zeros((0, 2)))
             vis_parts = [arr_ for arr_ in (sc.gems, sc.items, hearts) if len(arr_)]
             vis = np.vstack(vis_parts) if vis_parts else np.zeros((0, 2))
@@ -800,6 +963,8 @@ def cmd_run(args):
                     and now - last_stuck > 1.5):
                 last_stuck = now
                 mh.clear()
+                adb.release()
+                last_repress = now
                 om.add(sc.player + last_v * 30.0, cam.C, now)      # remember the spot we just hit as an obstacle
                 sc.obstacles = om.screen_positions(cam.C, now)
                 side = np.array([-last_v[1], last_v[0]])
@@ -876,6 +1041,10 @@ def cmd_run(args):
             pass
         try:
             adb.release()
+        except BaseException:
+            pass
+        try:
+            adb.unstick()
         except BaseException:
             pass
         print(f"Stopped. {st.runs} runs in {int((time.time() - st.t0) / 60)} minutes.")

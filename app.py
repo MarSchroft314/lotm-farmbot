@@ -137,7 +137,7 @@ class ProcRef:
     def kill(self):
         try:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(self.pid), "/F"], capture_output=True, timeout=10,
+                subprocess.run(["taskkill", "/PID", str(self.pid), "/T", "/F"], capture_output=True, timeout=10,
                                creationflags=0x08000000)
             else:
                 import signal
@@ -322,12 +322,46 @@ class Acct:
         else:
             self.state = "stopped"
 
+    def unstick_touch(self):
+        """Release any held evdev Slot 0 or Android motionevent touch in a short non-blocking worker."""
+        serial = self.spec.get("serial")
+        if not serial:
+            return
+        adb_exe = self._env().get("FARMBOT_ADB", "adb")
+        shell_cmd = (
+            "if test -w /dev/input/event4; then "
+            "(sendevent -- /dev/input/event4 3 47 0 2>/dev/null || sendevent /dev/input/event4 3 47 0); "
+            "(sendevent -- /dev/input/event4 3 57 -1 2>/dev/null || sendevent /dev/input/event4 3 57 -1); "
+            "(sendevent -- /dev/input/event4 1 330 0 2>/dev/null || sendevent /dev/input/event4 1 330 0); "
+            "(sendevent -- /dev/input/event4 0 0 0 2>/dev/null || sendevent /dev/input/event4 0 0 0); fi; "
+            "sdk=$(getprop ro.build.version.sdk); "
+            "if [ \"${sdk:-0}\" -ge 29 ] 2>/dev/null; then "
+            "input motionevent UP 216 1024; input motionevent CANCEL 216 1024; fi"
+        )
+
+        def _do():
+            try:
+                kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                subprocess.run([adb_exe, "-s", serial, "shell", shell_cmd], capture_output=True, timeout=5, **kw)
+            except Exception:
+                pass
+
+        threading.Thread(target=_do, daemon=True).start()
+
     def kill(self):
         if self.proc and self.proc.poll() is None:
             try:
-                self.proc.kill()
-            except OSError:
-                pass
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True, timeout=10,
+                                   creationflags=0x08000000)
+                else:
+                    self.proc.kill()
+            except Exception:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        self.unstick_touch()
 
     def poll(self, now):
         """Called every ~0.5s: read status, detect crash / hang, restart."""
@@ -357,9 +391,11 @@ class Acct:
         # process is gone
         if self.state == "stopping":
             self.state = "stopped"
+            self.unstick_touch()
             self.log("stopped", "info")
         elif self.state in ("running", "starting"):
             code = p.returncode if p else "?"
+            self.unstick_touch()
             self.log(f"!! bot exited unexpectedly (code {code}) -> restarting in 5s", "warn")
             self._schedule_restart(now, count=True)
         elif self.state in ("restarting", "queued") and self.want and now >= self.restart_at:

@@ -126,8 +126,8 @@ def detect_hud(img, hsv, cfg):
     roi[10:62, 52:220] = 255
     red = cv2.morphologyEx(red & roi, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3)))
     hp = None
-    for x, y, bw, bh, a, c in _components(red, 28):
-        if bw >= 28 and 5 <= bh <= 26 and a >= 0.60 * bw * bh and (hp is None or bw > hp[2]):
+    for x, y, bw, bh, a, c in _components(red, 12):
+        if bw >= 12 and 5 <= bh <= 26 and a >= 0.60 * bw * bh and (hp is None or bw > hp[2]):
             hp = (x, y, bw, bh)
 
     # minimap: circular radar in top-left corner with dark interior + centered white player dot (distinguishes from weapon circle below)
