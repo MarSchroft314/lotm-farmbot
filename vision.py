@@ -104,6 +104,7 @@ class Scene:
     skill_charge: float | None = None # Gale Volley purple ring fill ratio (0..1)
     skill_ready: bool = False         # True when Gale Volley ring is charged >= 90%
     gems_vis: np.ndarray | None = None  # bool mask aligned with gems_mem: True = seen this frame
+    skill_pos: tuple | None = None    # detected center (x, y) in ref coords for bottom-right skill ring
 
 
 def _components(mask, min_area=3):
@@ -116,46 +117,99 @@ def _components(mask, min_area=3):
 
 
 def detect_hud(img, hsv, cfg):
-    """Auto-detect the player's health bar and the minimap (HUD layout differs between phones/emulators)."""
+    """Auto-detect the player's health bar and the minimap across emulators/DPIs."""
     h, w = img.shape[:2]
     hh, ss, vv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    # health bar: wide red strip in the top-left corner
+    # health bar: solid wide red strip in the top-left corner (handles both DPI 320 and DPI 240 layouts)
     red = (((hh <= 8) | (hh >= 170)) & (ss > 110) & (vv > 110)).astype(np.uint8) * 255
     roi = np.zeros_like(red)
-    roi[15:110, 114:215] = 255
+    roi[10:62, 52:220] = 255
     red = cv2.morphologyEx(red & roi, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3)))
     hp = None
-    for x, y, bw, bh, a, c in _components(red, 30):
-        if bw >= 30 and 5 <= bh <= 26 and (hp is None or bw > hp[2]):
+    for x, y, bw, bh, a, c in _components(red, 28):
+        if bw >= 28 and 5 <= bh <= 26 and a >= 0.60 * bw * bh and (hp is None or bw > hp[2]):
             hp = (x, y, bw, bh)
-    # minimap: circle in the top-left corner, below the health bar
+
+    # minimap: circular radar in top-left corner with dark interior + centered white player dot (distinguishes from weapon circle below)
     gray = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (5, 5), 1.5)
     sub = gray[:260, :140]
-    circles = cv2.HoughCircles(sub, cv2.HOUGH_GRADIENT, dp=1.2, minDist=40, param1=90, param2=22,
-                               minRadius=34, maxRadius=50)
+    circles = cv2.HoughCircles(sub, cv2.HOUGH_GRADIENT, dp=1.2, minDist=28, param1=90, param2=20,
+                               minRadius=20, maxRadius=52)
     mm = None
     if circles is not None:
-        cand = [c for c in circles[0] if c[1] > 80 and c[0] < 100]
-        if cand:
-            mm = tuple(float(v) for v in cand[0])
+        best_sc = -1e9
+        best_c = None
+        for cx, cy, cr in circles[0]:
+            cx, cy, cr = float(cx), float(cy), float(cr)
+            if not (65.0 <= cy <= 165.0 and cx < 100.0):
+                continue
+            r_in = max(8, int(round(cr - 4.0)))
+            x0, x1 = max(0, int(cx - cr)), min(w, int(cx + cr + 1))
+            y0, y1 = max(0, int(cy - cr)), min(h, int(cy + cr + 1))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            mask = np.zeros((h, w), np.uint8)
+            cv2.circle(mask, (int(round(cx)), int(round(cy))), r_in, 255, -1)
+            sub_m = mask[y0:y1, x0:x1] > 0
+            area = int(sub_m.sum())
+            if area < 50:
+                continue
+            sub_v = vv[y0:y1, x0:x1][sub_m]
+            sub_s = ss[y0:y1, x0:x1][sub_m]
+            sub_h = hh[y0:y1, x0:x1][sub_m]
+            med_v = float(np.median(sub_v))
+            if med_v >= 70.0:
+                continue
+            white_2d = (vv[y0:y1, x0:x1] > 205) & (ss[y0:y1, x0:x1] < 65) & sub_m
+            n_w = int(white_2d.sum())
+            if 2 <= n_w <= min(35, int(0.08 * area)):
+                wys, wxs = np.nonzero(white_2d)
+                wx = float(x0 + wxs.mean())
+                wy = float(y0 + wys.mean())
+                w_dist = float(np.hypot(wx - cx, wy - cy))
+                if w_dist <= 0.45 * cr:
+                    n_red = int((((sub_h <= 12) | (sub_h >= 168)) & (sub_s > 130) & (sub_v > 130)).sum())
+                    sc = 20.0 * min(n_red, 8) + 15.0 * max(0.0, 1.0 - w_dist / (0.5 * cr)) + 8.0 * (1.0 - (cy - 65.0) / 100.0)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_c = (cx, cy, cr)
+        mm = best_c
     return hp, mm
+
+
+def _detect_skill_info(hsv, w, h, skill_btn=(0.137, 0.168)):
+    """Sample bottom-right skill ring across standard (DPI 320) and compact (DPI 240) layouts. Returns (charge, ready, (cx, cy))."""
+    cands = [
+        (skill_btn[0], skill_btn[1], 0.086),   # standard DPI 320 (e.g. BlueStacks Desktop 720x1280)
+        (0.082, 0.101, 0.056),                  # compact DPI 240 (e.g. BlueStacks 5 900x1600)
+    ]
+    best_charge = -1.0
+    best_pos = (w - skill_btn[0] * w, h - skill_btn[1] * w)
+    for bx, by, br in cands:
+        cx = w - bx * w
+        cy = h - by * w
+        r = br * w
+        lit = 0
+        for k in range(36):
+            ang = k * (2.0 * np.pi / 36.0)
+            px = int(round(cx + r * np.cos(ang)))
+            py = int(round(cy + r * np.sin(ang)))
+            if 0 <= px < w and 0 <= py < h:
+                patch = hsv[max(0, py - 1):min(h, py + 2), max(0, px - 1):min(w, px + 2)]
+                if ((patch[:, :, 0] >= 110) & (patch[:, :, 0] <= 150) & (patch[:, :, 1] >= 50) & (patch[:, :, 2] >= 155)).any():
+                    lit += 1
+        chg = lit / 36.0
+        if chg > best_charge:
+            best_charge = chg
+            best_pos = (float(cx), float(cy))
+    best_charge = max(0.0, best_charge)
+    return best_charge, best_charge >= 0.90, best_pos
+
 
 def detect_skill_charge(hsv, w, h, skill_btn=(0.137, 0.168)):
     """Sample 36 angles along the Gale Volley circular ring in bottom-right corner. Returns (charge 0..1, ready bool)."""
-    cx = w - skill_btn[0] * w
-    cy = h - skill_btn[1] * w
-    r = 0.086 * w
-    lit = 0
-    for k in range(36):
-        ang = k * (2.0 * np.pi / 36.0)
-        px = int(round(cx + r * np.cos(ang)))
-        py = int(round(cy + r * np.sin(ang)))
-        if 0 <= px < w and 0 <= py < h:
-            patch = hsv[max(0, py - 1):min(h, py + 2), max(0, px - 1):min(w, px + 2)]
-            if ((patch[:, :, 0] >= 110) & (patch[:, :, 0] <= 150) & (patch[:, :, 1] >= 50) & (patch[:, :, 2] >= 155)).any():
-                lit += 1
-    charge = lit / 36.0
-    return charge, charge >= 0.90
+    charge, ready, _ = _detect_skill_info(hsv, w, h, skill_btn=skill_btn)
+    return charge, ready
 
 
 def minimap_enemies(img, hsv, mm_c, player, cfg):
@@ -181,8 +235,8 @@ def minimap_enemies(img, hsv, mm_c, player, cfg):
     line &= ~cv2.dilate(white | red, np.ones((3, 3), np.uint8))
     k = None
     best = 0
-    for x, y, bw, bh, a, c in _components(line, 25):
-        if 28 <= bh <= 64 and 12 <= bw <= 40 and 0.35 <= bw / bh <= 0.7 and bw * bh > best:
+    for x, y, bw, bh, a, c in _components(line, 18):
+        if 14 <= bh <= 64 and 7 <= bw <= 40 and 0.35 <= bw / bh <= 0.7 and bw * bh > best:
             best = bw * bh
             k = 0.5 * (w / bw + h / bh)
     if k is None:
@@ -438,9 +492,9 @@ def analyze(bgr: np.ndarray, cfg: VisionCfg = VisionCfg()) -> Scene:
     sc.bullet_core = np.array(bullet_core, dtype=bool)
     sc.hearts = arr(hearts)
     if hud_ok:
-        sc.skill_charge, sc.skill_ready = detect_skill_charge(hsv, w, h)
+        sc.skill_charge, sc.skill_ready, sc.skill_pos = _detect_skill_info(hsv, w, h)
     else:
-        sc.skill_charge, sc.skill_ready = None, False
+        sc.skill_charge, sc.skill_ready, sc.skill_pos = None, False, None
     return sc
 
 

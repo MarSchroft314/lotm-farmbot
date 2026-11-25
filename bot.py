@@ -7,8 +7,7 @@
   python bot.py analyze image.png      # run detection on an existing image
 """
 import argparse
-import json
-import collections, os, struct, subprocess, sys, time, json, threading
+import collections, json, os, re, struct, subprocess, sys, threading, time
 
 # Windows: the bot runs without a console window -> each adb child process must be hidden, otherwise cmd windows flash constantly
 _NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -155,11 +154,11 @@ class Adb:
     def __init__(self, serial=None, touch="motionevent", move_interval=0.30):
         self.base = [os.environ.get("FARMBOT_ADB") or "adb"] + (["-s", serial] if serial else [])
         self.touch_mode = touch
-        if self.touch_mode == "motionevent":
-            sdk_out = self.run("shell", "getprop", "ro.build.version.sdk").stdout.decode(errors="ignore").strip()
-            if sdk_out.isdigit() and int(sdk_out) < 29:
-                self.touch_mode = "swipe"
-                print(f"Android SDK {sdk_out} (< 29) does not support input motionevent -> auto-switching touch mode to swipe")
+        self.ev_dev = None
+        self.ev_max = (32767, 32767)
+        self.ev_orient = 0
+        self.W = 720
+        self.H = 1280
         self.move_interval = move_interval
         self.sh = subprocess.Popen(self.base + ["shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
@@ -172,6 +171,58 @@ class Adb:
         self.last = None             # joystick point currently held
         self.last_send = 0.0
         self.swipe_end = 0.0
+        if self.touch_mode == "motionevent":
+            sdk_out = self.run("shell", "getprop", "ro.build.version.sdk").stdout.decode(errors="ignore").strip()
+            if sdk_out.isdigit() and int(sdk_out) < 29:
+                if self._probe_evdev():
+                    self.touch_mode = "evdev"
+                    print(
+                        f"Android SDK {sdk_out} (< 29) -> using continuous hardware touch "
+                        f"({self.ev_dev}, max={self.ev_max[0]}x{self.ev_max[1]}, orient={self.ev_orient})"
+                    )
+                else:
+                    self.touch_mode = "swipe"
+                    print(f"Android SDK {sdk_out} (< 29) does not support input motionevent -> auto-switching touch mode to swipe")
+
+    def _probe_evdev(self):
+        """Find a writable multitouch evdev node + max raw axes + SurfaceOrientation for Android < 10."""
+        pl = self.run("shell", "getevent", "-pl").stdout.decode(errors="ignore")
+        parts = re.split(r"(?=add device \d+:)", pl)
+        for blk in parts:
+            m_dev = re.search(r"add device \d+:\s*(/dev/input/event\d+)", blk)
+            if not m_dev:
+                continue
+            if "ABS_MT_POSITION_X" not in blk or "ABS_MT_POSITION_Y" not in blk or "BTN_TOUCH" not in blk:
+                continue
+            dev = m_dev.group(1).strip()
+            chk = self.run("shell", f"test -w {dev} && echo OK").stdout.decode(errors="ignore")
+            if "OK" not in chk:
+                continue
+            mx_m = re.search(r"ABS_MT_POSITION_X[^\n]*\bmax\s+(\d+)", blk)
+            my_m = re.search(r"ABS_MT_POSITION_Y[^\n]*\bmax\s+(\d+)", blk)
+            mx = int(mx_m.group(1)) if mx_m else 32767
+            my = int(my_m.group(1)) if my_m else 32767
+            di = self.run("shell", "dumpsys", "input").stdout.decode(errors="ignore")
+            mo = re.search(r"SurfaceOrientation:\s*([0-3])", di) or re.search(r"Viewport:[^\n]*\borientation=([0-3])", di)
+            self.ev_dev = dev
+            self.ev_max = (mx, my)
+            self.ev_orient = int(mo.group(1)) if mo else 0
+            return True
+        return False
+
+    def _ev_xy(self, x, y):
+        """Map logical screen (x, y) to raw evdev coordinates inverting SurfaceOrientation."""
+        u = max(0.0, min(1.0, float(x) / max(1, self.W)))
+        v = max(0.0, min(1.0, float(y) / max(1, self.H)))
+        mx, my = self.ev_max
+        o = self.ev_orient
+        if o == 1:
+            return int(round((1.0 - v) * mx)), int(round(u * my))
+        if o == 2:
+            return int(round((1.0 - u) * mx)), int(round((1.0 - v) * my))
+        if o == 3:
+            return int(round(v * mx)), int(round((1.0 - u) * my))
+        return int(round(u * mx)), int(round(v * my))
 
     def _reader(self):
         try:
@@ -201,13 +252,15 @@ class Adb:
     def size(self):
         img = self.screencap()
         if img is not None:
-            return int(img.shape[1]), int(img.shape[0])
+            self.W, self.H = int(img.shape[1]), int(img.shape[0])
+            return self.W, self.H
         out = self.run("shell", "wm", "size").stdout.decode(errors="ignore")
         toks = out.strip().split()
         if not toks or "x" not in toks[-1]:
             raise SystemExit("Could not read screen size from ADB — check device connection")
         w, h = toks[-1].split("x")
-        return int(w), int(h)
+        self.W, self.H = int(w), int(h)
+        return self.W, self.H
 
     def screencap(self):
         out = self.run("exec-out", "screencap").stdout
@@ -260,6 +313,26 @@ class Adb:
                 return
             self._w(f"input motionevent MOVE {tgt[0]} {tgt[1]}")
             self.last = tgt
+        elif self.touch_mode == "evdev":
+            if self.pending >= 1:
+                return
+            d = self.ev_dev
+            if not self.down:
+                rx0, ry0 = self._ev_xy(ax, ay)
+                rx1, ry1 = self._ev_xy(tgt[0], tgt[1])
+                self._w(
+                    f"sendevent {d} 3 47 0; sendevent {d} 3 57 1; sendevent {d} 3 53 {rx0}; sendevent {d} 3 54 {ry0}; "
+                    f"sendevent {d} 1 330 1; sendevent {d} 0 0 0; "
+                    f"sendevent {d} 3 53 {rx1}; sendevent {d} 3 54 {ry1}; sendevent {d} 0 0 0"
+                )
+                self.down = True
+                self.last = tgt
+                return
+            if tgt == self.last or time.time() - self.last_send < (0.08 if urgent else self.move_interval):
+                return
+            rx1, ry1 = self._ev_xy(tgt[0], tgt[1])
+            self._w(f"sendevent {d} 3 53 {rx1}; sendevent {d} 3 54 {ry1}; sendevent {d} 0 0 0")
+            self.last = tgt
         else:   # swipe: old Android, the joystick is lifted between commands
             now = time.time()
             if self.pending == 0 and now >= self.swipe_end - 0.05:
@@ -272,6 +345,12 @@ class Adb:
         if self.touch_mode == "motionevent" and self.down:
             self.drain(1.0)
             self._w("input motionevent UP 0 0")
+            self.down = False
+            self.last = None
+        elif self.touch_mode == "evdev" and self.down:
+            self.drain(1.0)
+            d = self.ev_dev
+            self._w(f"sendevent {d} 3 47 0; sendevent {d} 3 57 4294967295; sendevent {d} 1 330 0; sendevent {d} 0 0 0")
             self.down = False
             self.last = None
 
@@ -485,7 +564,7 @@ def cmd_run(args):
     cfg = load_cfg(args.config or os.path.join(HERE, "config.json"))
     adb = Adb(args.serial, args.touch, cfg["move_interval"])
     W, H = adb.size()
-    print(f"Device {W}x{H}, touch={args.touch}. Starting in 3 seconds (Ctrl+C to stop, do NOT click in this window)...")
+    print(f"Device {W}x{H}, touch={adb.touch_mode}. Starting in 3 seconds (Ctrl+C to stop, do NOT click in this window)...")
     if W != 720:
         print("  (hint: set MuMu to 720x1280 for the lightest load)")
     time.sleep(3)
@@ -737,7 +816,10 @@ def cmd_run(args):
                 near = int((np.hypot(d[:, 0] - sc.player[0], d[:, 1] - sc.player[1]) <= cfg["skill_radius"]).sum()) if len(d) else 0
                 low_hp_trig = (sc.hp_frac is not None and sc.hp_frac < 0.65 and near >= 2)
                 if sc.skill_ready and (near >= cfg["skill_min_enemies"] or sc.boss is not None or low_hp_trig):
-                    adb.tap(W - cfg["skill_btn"][0] * W, H - cfg["skill_btn"][1] * W)
+                    if getattr(sc, "skill_pos", None) is not None:
+                        adb.tap(sc.skill_pos[0] * sc.scale, sc.skill_pos[1] * sc.scale)
+                    else:
+                        adb.tap(W - cfg["skill_btn"][0] * W, H - cfg["skill_btn"][1] * W)
                     st.last_skill = time.time()
                     st.skills += 1
                     chg = int(round((sc.skill_charge or 0.0) * 100))
