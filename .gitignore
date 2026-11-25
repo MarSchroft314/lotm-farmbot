@@ -10,3 +10,7 @@ unknown_*.png
 snap_*.png
 quiz_*.png
 quiz_mistakes.json
+android_app/local.properties
+android_app/.gradle/
+android_app/**/build/
+*.apk
